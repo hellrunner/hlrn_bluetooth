@@ -4,7 +4,7 @@ use crate::charge;
 use crate::engine::{Engine, Order, State};
 use crate::model::{Device, Health, addr_text};
 use crate::popup::Popup;
-use crate::settings::{self, Corner, Settings};
+use crate::settings::{self, Corner, HEIGHTS, Settings};
 use crate::theme::*;
 use crate::{sys, tray};
 use eframe::egui::{self, Color32, RichText};
@@ -13,7 +13,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-pub const SIZE: [f32; 2] = [400.0, 270.0];
+/// Width and the full height, which is 1x in the settings.
+const FULL: [f32; 2] = [400.0, 540.0];
+pub const SIZE: [f32; 2] = [FULL[0], FULL[1] * 0.75];
+/// Dialogs and pages need at least this much.
+const ROOMY: f32 = FULL[1] * 0.5;
 const GREEN: Color32 = Color32::from_rgb(120, 178, 110);
 const AMBER: Color32 = Color32::from_rgb(222, 160, 72);
 
@@ -61,7 +65,7 @@ impl App {
         let mut app = Self::build(&ctx, engine, page);
         app.engine.wake_pad.store(app.settings.wake_pad, Relaxed);
         if window != 0 && !demo {
-            app.popup = Arc::new(Popup::new(window, app.engine.clone(), &app.settings));
+            app.popup = Arc::new(Popup::new(window, app.engine.clone(), &app.settings, app.height()));
             tray::start(app.engine.clone(), app.popup.clone());
             app.start = Some(if hidden { Start::Tray } else { Start::Open });
         }
@@ -73,7 +77,7 @@ impl App {
         let settings = if engine.demo { Settings::default() } else { settings::data_dir().map(|d| Settings::load(&d)).unwrap_or_default() };
         Self {
             page,
-            popup: Arc::new(Popup::new(0, engine.clone(), &settings)),
+            popup: Arc::new(Popup::new(0, engine.clone(), &settings, SIZE[1])),
             saved: settings.clone(),
             settings,
             autostart: !engine.demo && settings::autostart(),
@@ -86,6 +90,18 @@ impl App {
             called: false,
             engine,
         }
+    }
+
+    /// The lowest window has room for one device only, so the row with the buttons is left out.
+    fn compact(&self) -> bool {
+        let s = self.engine.state();
+        let calm = s.radio == Some(true) && s.jobs.is_empty() && s.question.is_none() && !matches!(s.message, Some((false, _)));
+        self.settings.height == 25 && self.page == Page::Devices && self.confirm.is_none() && calm
+    }
+
+    fn height(&self) -> f32 {
+        let chosen = FULL[1] * self.settings.height as f32 / 100.0;
+        if self.compact() { chosen } else { chosen.max(ROOMY) }
     }
 
     /// To the tray, or away for good when there is no icon to come back from.
@@ -127,7 +143,7 @@ impl App {
         }
     }
 
-    fn title_bar(&mut self, ui: &mut egui::Ui) {
+    fn title_bar(&mut self, ui: &mut egui::Ui, compact: bool) {
         ui.horizontal(|ui| {
             ui.add(egui::Image::new(&self.art.logo).fit_to_exact_size(egui::vec2(28.0, 28.0)));
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -142,6 +158,12 @@ impl App {
                 let open = self.page == Page::Settings;
                 if ui.selectable_label(open, "Настройки").clicked() {
                     self.page = if open { Page::Devices } else { Page::Settings };
+                }
+                if compact {
+                    ui.add_space(4.0);
+                    if ui.add(main_button("+")).on_hover_text("Добавить устройство").clicked() {
+                        self.page = Page::Add;
+                    }
                 }
             });
         });
@@ -390,6 +412,14 @@ impl App {
                     }
                 });
             }
+            line(ui, "Высота окна", |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                // Right to left, so listed backwards.
+                for h in HEIGHTS.into_iter().rev() {
+                    let name = format!("{}x", h as f32 / 100.0).replace('.', ",");
+                    ui.selectable_value(&mut s.height, h, name);
+                }
+            });
             line(ui, "Отступ от края", |ui| {
                 ui.label(format!("{}", s.gap));
                 ui.spacing_mut().slider_width = 110.0;
@@ -495,6 +525,10 @@ impl App {
             }
         }
         self.engine.search(self.page == Page::Add && self.engine.visible.load(Relaxed));
+        if self.start.is_none() {
+            self.popup.set_height(self.height());
+        }
+        let compact = self.compact();
         let ctx = ui.ctx().clone();
         let window = ui.max_rect();
         let p = ui.painter();
@@ -512,10 +546,12 @@ impl App {
         }
         let pad = egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 14, top: 9, bottom: 4 });
         egui::Panel::top("header").frame(pad).show_separator_line(false).show(ui, |ui| {
-            self.title_bar(ui);
+            self.title_bar(ui, compact);
             ui.add_space(9.0);
-            self.header(ui);
-            self.message(ui);
+            if !compact {
+                self.header(ui);
+                self.message(ui);
+            }
         });
         egui::CentralPanel::default().frame(pad).show(ui, |ui| {
             let asking = self.confirm.is_some() || self.engine.state().question.is_some();
@@ -659,13 +695,44 @@ mod tests {
             for order in [Order::Repair, Order::Forget] {
                 a.confirm = Some((Device { name: name.into(), kind, ..base.clone() }, order));
                 for _ in 0..3 {
-                    frame_in(&mut a, &ctx, SIZE[1], vec![]);
+                    frame_in(&mut a, &ctx, ROOMY, vec![]);
                 }
-                let shown = frame_in(&mut a, &ctx, SIZE[1], vec![]);
+                let shown = frame_in(&mut a, &ctx, ROOMY, vec![]);
                 let (_, r) = shown.iter().find(|(t, _)| t == "Оставить").expect("buttons");
                 let (_, top) = shown.iter().find(|(t, _)| t.starts_with("Починить?") || t.starts_with("Забыть?")).expect("title");
-                assert!(top.top() >= 4.0 && r.bottom() <= SIZE[1] - 12.0, "{name} {order:?}: {top:?} {r:?}");
+                assert!(top.top() >= 4.0 && r.bottom() <= ROOMY - 12.0, "{name} {order:?}: {top:?} {r:?}");
             }
+        }
+    }
+
+    #[test]
+    fn heights() {
+        let (mut a, ctx) = app(Page::Devices);
+        for (percent, height) in [(100, 540.0), (75, 405.0), (50, 270.0), (25, 135.0)] {
+            a.settings.height = percent;
+            assert_eq!(a.height(), height);
+        }
+        // The lowest one shows a whole device and still leads everywhere.
+        frame_in(&mut a, &ctx, 135.0, vec![]);
+        let shown = frame_in(&mut a, &ctx, 135.0, vec![]);
+        assert!(shown.iter().any(|(t, r)| t.starts_with("Подключено") && r.bottom() < 125.0), "{shown:?}");
+        assert!(!shown.iter().any(|(t, _)| t.starts_with("Bluetooth")));
+        click(&mut a, &ctx, "+");
+        assert_eq!((a.page, a.height()), (Page::Add, ROOMY));
+        a.page = Page::Devices;
+        a.engine.state().message = Some((false, "x".into()));
+        assert_eq!(a.height(), ROOMY);
+        a.engine.state().message = None;
+        a.engine.state().radio = Some(false);
+        assert_eq!(a.height(), ROOMY);
+    }
+
+    #[test]
+    fn height_is_chosen_in_settings() {
+        let (mut a, ctx) = app(Page::Settings);
+        for (name, percent) in [("1x", 100), ("0,5x", 50), ("0,25x", 25), ("0,75x", 75)] {
+            click(&mut a, &ctx, name);
+            assert_eq!(a.settings.height, percent);
         }
     }
 

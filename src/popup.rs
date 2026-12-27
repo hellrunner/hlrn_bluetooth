@@ -1,7 +1,7 @@
 //! Shows the window in its corner of the screen and hides it. Used by the window itself and by the tray thread.
 use crate::engine::Engine;
 use crate::settings::{Corner, Settings};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -13,12 +13,14 @@ pub struct Popup {
     window: isize,
     engine: Arc<Engine>,
     place: Mutex<(Corner, u8)>,
+    /// In points, not pixels.
+    height: AtomicU32,
     hidden_at: Mutex<Option<Instant>>,
 }
 
 impl Popup {
-    pub fn new(window: isize, engine: Arc<Engine>, s: &Settings) -> Self {
-        Self { window, engine, place: Mutex::new((s.corner, s.gap)), hidden_at: Mutex::default() }
+    pub fn new(window: isize, engine: Arc<Engine>, s: &Settings, height: f32) -> Self {
+        Self { window, engine, place: Mutex::new((s.corner, s.gap)), height: AtomicU32::new(height as u32), hidden_at: Mutex::default() }
     }
 
     fn handle(&self) -> HWND {
@@ -31,6 +33,13 @@ impl Popup {
         self.arrange();
     }
 
+    /// The window grows or shrinks away from its corner.
+    pub fn set_height(&self, height: f32) {
+        if self.height.swap(height as u32, Relaxed) != height as u32 {
+            self.arrange();
+        }
+    }
+
     fn arrange(&self) {
         if self.window == 0 {
             return;
@@ -41,9 +50,11 @@ impl Popup {
         unsafe {
             let known = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut area as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok();
             if known && GetWindowRect(h, &mut r).is_ok() {
-                let gap = gap as i32 * GetDpiForWindow(h).max(96) as i32 / 96;
-                let [x, y] = corner.place([area.left, area.top, area.right, area.bottom], [r.right - r.left, r.bottom - r.top], gap);
-                let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                let dpi = GetDpiForWindow(h).max(96) as i32;
+                let gap = gap as i32 * dpi / 96;
+                let size = [r.right - r.left, (self.height.load(Relaxed) as i32 * dpi / 96).min(area.bottom - area.top)];
+                let [x, y] = corner.place([area.left, area.top, area.right, area.bottom], size, gap);
+                let _ = SetWindowPos(h, None, x, y, size[0], size[1], SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
     }
