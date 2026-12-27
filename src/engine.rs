@@ -90,7 +90,7 @@ pub struct Engine {
     kick: (Mutex<bool>, Condvar),
     pub visible: AtomicBool,
     searching: AtomicBool,
-    repaint: Box<dyn Fn() + Send + Sync>,
+    painter: Box<dyn Fn() + Send + Sync>,
     pub demo: bool,
 }
 
@@ -101,7 +101,7 @@ impl Engine {
             kick: Default::default(),
             visible: AtomicBool::new(true),
             searching: AtomicBool::new(false),
-            repaint: Box::new(repaint),
+            painter: Box::new(repaint),
             demo,
         });
         if demo {
@@ -126,6 +126,10 @@ impl Engine {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub fn repaint(&self) {
+        (self.painter)();
+    }
+
     /// Look at the devices right now.
     pub fn wake(&self) {
         *self.kick.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
@@ -143,12 +147,12 @@ impl Engine {
         }
         s.ready = true;
         drop(s);
-        (self.repaint)();
+        self.repaint();
     }
 
     fn say(&self, good: bool, text: impl Into<String>) {
         self.state().message = Some((good, text.into()));
-        (self.repaint)();
+        self.repaint();
     }
 
     pub fn set_radio(self: &Arc<Self>, on: bool) {
@@ -165,7 +169,7 @@ impl Engine {
             }
             me.refresh();
             me.state().radio_busy = false;
-            (me.repaint)();
+            me.repaint();
         });
     }
 
@@ -184,7 +188,7 @@ impl Engine {
                 let s = seen.clone();
                 if let Err(e) = bt::search(&stop, move |d| {
                     s.state().see(d);
-                    (s.repaint)();
+                    s.repaint();
                 }) {
                     me.say(false, format!("Поиск не запустился. {e}"));
                     me.searching.store(false, Relaxed);
@@ -242,7 +246,7 @@ impl Engine {
                 Err(text) => s.message = Some((false, format!("{}: {text}", d.name))),
             }
             drop(s);
-            (me.repaint)();
+            me.repaint();
         });
     }
 }
@@ -259,7 +263,7 @@ impl Run<'_> {
         if let Some(j) = self.e.state().jobs.get_mut(&self.d.addr) {
             (j.text, j.hint) = (text.into(), hint.into());
         }
-        (self.e.repaint)();
+        self.e.repaint();
     }
 
     fn cancelled(&self) -> bool {
@@ -298,7 +302,7 @@ impl Run<'_> {
         Err(if self.linked() {
             "Связь есть, но Windows не создала устройство. Поможет \"Починить\"."
         } else {
-            "Не ответило. Проверь, что оно включено и не занято телефоном или приставкой. Если не помогло, нажми \"Починить\"."
+            "Не ответило. Проверь, что оно включено и не подключено к другому устройству. Если не помогло, нажми \"Починить\"."
         }
         .into())
     }
@@ -370,7 +374,7 @@ impl Run<'_> {
             let (tx, rx) = channel();
             let wait = !matches!(ask, Ask::ShowPin(_));
             e.state().question = Some(Question { name: name.clone(), ask, answer: tx });
-            (e.repaint)();
+            e.repaint();
             if !wait {
                 return Some(String::new());
             }

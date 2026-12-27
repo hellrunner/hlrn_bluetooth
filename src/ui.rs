@@ -2,16 +2,15 @@
 use crate::bt::Ask;
 use crate::engine::{Engine, Order, State};
 use crate::model::{Device, Health, addr_text};
-use crate::settings::{self, Settings};
+use crate::popup::Popup;
+use crate::settings::{self, Corner, Settings};
 use crate::theme::*;
 use crate::{sys, tray};
 use eframe::egui::{self, Color32, RichText};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const SIZE: [f32; 2] = [400.0, 540.0];
 const GREEN: Color32 = Color32::from_rgb(120, 178, 110);
@@ -24,6 +23,12 @@ pub enum Page {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Start {
+    Open,
+    Tray,
+}
+
 pub struct App {
     engine: Arc<Engine>,
     page: Page,
@@ -33,35 +38,14 @@ pub struct App {
     confirm: Option<(Device, Order)>,
     pin: String,
     art: Art,
-    /// The window itself; 0 in tests.
-    window: isize,
-    /// Started for the tray: hide after this many frames.
-    hide_after: u8,
-}
-
-/// Shows the window in the corner near the clock, or hides it.
-fn toggle(window: isize, visible: &AtomicBool, always_show: bool) {
-    let h = HWND(window as *mut _);
-    unsafe {
-        let shown = IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool();
-        if shown && !always_show {
-            visible.store(false, Relaxed);
-            let _ = ShowWindow(h, SW_HIDE);
-            return;
-        }
-        if !shown {
-            let (mut area, mut r) = (RECT::default(), RECT::default());
-            let _ = ShowWindow(h, SW_RESTORE);
-            let ok = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut area as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok();
-            if ok && GetWindowRect(h, &mut r).is_ok() {
-                let (x, y) = (area.right - (r.right - r.left) - 12, area.bottom - (r.bottom - r.top) - 12);
-                let _ = SetWindowPos(h, None, x.max(area.left), y.max(area.top), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-            }
-        }
-        visible.store(true, Relaxed);
-        let _ = ShowWindow(h, SW_SHOW);
-        let _ = SetForegroundWindow(h);
-    }
+    popup: Arc<Popup>,
+    /// What to do once the first frame is painted.
+    start: Option<Start>,
+    frames: u8,
+    /// The window had the focus, so losing it means a click elsewhere.
+    focused: bool,
+    /// The window has already come up for the current question.
+    called: bool,
 }
 
 impl App {
@@ -73,15 +57,13 @@ impl App {
             Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
             _ => 0,
         };
+        let mut app = Self::build(&ctx, engine, page);
         if window != 0 && !demo {
-            let (e, ctx) = (engine.clone(), ctx.clone());
-            tray::start(engine.clone(), move |always| {
-                toggle(window, &e.visible, always);
-                e.wake();
-                ctx.request_repaint();
-            });
+            app.popup = Arc::new(Popup::new(window, app.engine.clone(), &app.settings));
+            tray::start(app.engine.clone(), app.popup.clone());
+            app.start = Some(if hidden { Start::Tray } else { Start::Open });
         }
-        Self { window, hide_after: if hidden { 2 } else { 0 }, ..Self::build(&ctx, engine, page) }
+        app
     }
 
     fn build(ctx: &egui::Context, engine: Arc<Engine>, page: Page) -> Self {
@@ -89,14 +71,17 @@ impl App {
         let settings = if engine.demo { Settings::default() } else { settings::data_dir().map(|d| Settings::load(&d)).unwrap_or_default() };
         Self {
             page,
+            popup: Arc::new(Popup::new(0, engine.clone(), &settings)),
             saved: settings.clone(),
             settings,
             autostart: !engine.demo && settings::autostart(),
             confirm: None,
             pin: String::new(),
             art: Art::new(ctx),
-            window: 0,
-            hide_after: 0,
+            start: None,
+            frames: 0,
+            focused: false,
+            called: false,
             engine,
         }
     }
@@ -104,38 +89,43 @@ impl App {
     /// To the tray, or away for good when there is no icon to come back from.
     fn hide(&self, ctx: &egui::Context) {
         if tray::is_there() {
-            self.engine.visible.store(false, Relaxed);
-            // Not through egui: it does not know that the tray shows the window by itself, and would skip this.
-            unsafe {
-                let _ = ShowWindow(HWND(self.window as *mut _), SW_HIDE);
-            }
+            self.popup.hide();
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
-    /// Without an icon there would be no way back, so then the window comes to the screen instead.
-    fn start_in_tray(&self) {
+    /// The window opens off the screen; here it goes to its corner or to the tray.
+    fn first_place(&mut self, ctx: &egui::Context) {
+        // egui shows the window after the first frame, so earlier is of no use.
+        self.frames = self.frames.saturating_add(1);
+        if self.start.is_none() || self.frames < 2 {
+            return ctx.request_repaint();
+        }
+        let start = self.start.take();
+        // The icon is added on another thread and may need a moment.
         for _ in 0..20 {
             if tray::is_there() {
-                self.engine.visible.store(false, Relaxed);
-                unsafe {
-                    let _ = ShowWindow(HWND(self.window as *mut _), SW_HIDE);
-                }
-                return;
+                break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        unsafe {
-            let _ = SetWindowPos(HWND(self.window as *mut _), None, 100, 100, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        // Without an icon there would be no way back, so then the window opens anyway.
+        if start == Some(Start::Tray) && tray::is_there() { self.popup.hide() } else { self.popup.show() }
+    }
+
+    /// A click on any other window sends this one back to the tray.
+    fn hide_when_left(&mut self) {
+        if self.start.is_some() || !self.engine.visible.load(Relaxed) {
+            self.focused = false;
+        } else if !self.popup.left() {
+            self.focused = true;
+        } else if std::mem::take(&mut self.focused) && tray::is_there() {
+            self.popup.hide();
         }
     }
 
     fn title_bar(&mut self, ui: &mut egui::Ui) {
-        let bar = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 32.0));
-        if ui.interact(bar, ui.scope_id().with("title"), egui::Sense::click_and_drag()).drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
         ui.horizontal(|ui| {
             ui.add(egui::Image::new(&self.art.logo).fit_to_exact_size(egui::vec2(28.0, 28.0)));
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -295,7 +285,18 @@ impl App {
             ui.spinner();
             ui.label("Ищу устройства рядом");
         });
-        ui.add(egui::Label::new(RichText::new("Включи на устройстве режим сопряжения. DualSense: отключи кабель, зажми Create и PS до частого мигания.").size(13.0).color(DIM)).wrap());
+        ui.add(egui::Label::new(RichText::new("Включи на устройстве режим сопряжения, индикатор должен часто мигать.").size(13.0).color(DIM)).wrap());
+        egui::CollapsingHeader::new(RichText::new("Как это сделать?").size(13.0)).show(ui, |ui| {
+            for (what, how) in [
+                ("Наушники, колонка", "выключи и держи кнопку питания или Bluetooth около 7 секунд."),
+                ("Мышь, клавиатура", "держи кнопку Bluetooth или номера канала около 3 секунд."),
+                ("Геймпад Xbox", "включи и держи маленькую кнопку сопряжения сверху."),
+                ("Геймпад PlayStation", "без кабеля зажми PS и Create (на PS4 - Share)."),
+                ("Телефон, компьютер, телевизор", "открой на нём настройки Bluetooth."),
+            ] {
+                ui.add(egui::Label::new(RichText::new(format!("{what}: {how}")).size(13.0).color(DIM)).wrap());
+            }
+        });
         let engine = self.engine.clone();
         let s = engine.state();
         let mut orders = vec![];
@@ -359,6 +360,27 @@ impl App {
                 ui.checkbox(&mut s.texture, "");
             });
         });
+        let s = &mut self.settings;
+        let before = s.corner;
+        card(ui, |ui| {
+            ui.label("Где показывать окно");
+            for row in [[(Corner::TopLeft, "Слева сверху"), (Corner::TopRight, "Справа сверху")], [(Corner::BottomLeft, "Слева снизу"), (Corner::BottomRight, "Справа снизу")]] {
+                ui.columns(2, |c| {
+                    for (ui, (corner, name)) in c.iter_mut().zip(row) {
+                        ui.vertical_centered_justified(|ui| ui.selectable_value(&mut s.corner, corner, name));
+                    }
+                });
+            }
+            line(ui, "Отступ от края", |ui| {
+                ui.label(format!("{}", s.gap));
+                ui.spacing_mut().slider_width = 110.0;
+                ui.add(egui::Slider::new(&mut s.gap, 0..=100).show_value(false));
+            });
+        });
+        // The gap is applied in `draw` once the mouse is up: the window must not run away from under the slider.
+        if before != s.corner {
+            self.popup.stick(s);
+        }
         card(ui, |ui| {
             if ui.button("Bluetooth в Параметрах Windows").clicked() {
                 sys::open("ms-settings:bluetooth");
@@ -445,6 +467,9 @@ impl App {
     fn draw(&mut self, ui: &mut egui::Ui) {
         // Saved once the mouse is released, not on every step of a slider.
         if self.settings != self.saved && !ui.input(|i| i.pointer.any_down()) {
+            if self.settings.gap != self.saved.gap {
+                self.popup.stick(&self.settings);
+            }
             self.saved = self.settings.clone();
             if !cfg!(test) && !self.engine.demo && let Some(d) = settings::data_dir() {
                 self.settings.save(&d);
@@ -466,7 +491,6 @@ impl App {
             let x = |t: f32| window.left() + 14.0 + (window.width() - 28.0) * t;
             p.line_segment([egui::pos2(x(from), y), egui::pos2(x(to), y - 1.0)], egui::Stroke::new(w, Color32::from_rgb(150, 30, 30)));
         }
-        resize_edges(&ctx, window);
         let pad = egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 14, top: 9, bottom: 4 });
         egui::Panel::top("header").frame(pad).show_separator_line(false).show(ui, |ui| {
             self.title_bar(ui);
@@ -521,19 +545,23 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide(ctx);
         }
+        self.hide_when_left();
         if !self.engine.visible.load(Relaxed) {
             self.engine.search(false);
+            // A device waits for a code: without an answer the pairing would fail in silence.
+            let asked = self.engine.state().question.is_some();
+            if asked && !std::mem::replace(&mut self.called, true) {
+                self.popup.show();
+            }
+        }
+        if self.called && self.engine.state().question.is_none() {
+            self.called = false;
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        // egui shows the window after the first frame, so it can hide only on the second one.
-        if self.hide_after > 0 {
-            self.hide_after -= 1;
-            ui.ctx().request_repaint();
-            if self.hide_after == 0 {
-                self.start_in_tray();
-            }
+        if self.start.is_some() {
+            self.first_place(&ui.ctx().clone());
         }
         self.draw(ui);
         // "Linked but useless" depends on time, not only on events.
@@ -560,7 +588,7 @@ mod tests {
                 _ => {}
             }
         }
-        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 540.0))), events, ..Default::default() };
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(SIZE[0], SIZE[1]))), events, ..Default::default() };
         let out = ctx.run_ui(input, |ui| app.draw(ui));
         let mut v = vec![];
         out.shapes.iter().for_each(|s| texts(&s.shape, &mut v));
@@ -583,13 +611,16 @@ mod tests {
     }
 
     #[test]
-    fn everything_fits_the_narrowest_window() {
+    fn everything_fits_the_window() {
         for page in [Page::Devices, Page::Add, Page::Settings] {
             let (mut a, ctx) = app(page);
             a.engine.state().devices[0].name = "Очень длинное имя беспроводного устройства, которое не влезает".into();
+            if page == Page::Add {
+                click(&mut a, &ctx, "Как это сделать?");
+            }
             frame(&mut a, &ctx, vec![]);
             for (t, r) in frame(&mut a, &ctx, vec![]) {
-                assert!(r.left() >= 0.0 && r.right() <= 360.0, "{page:?}: {t} {r:?}");
+                assert!(r.left() >= 0.0 && r.right() <= SIZE[0], "{page:?}: {t} {r:?}");
             }
         }
     }

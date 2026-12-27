@@ -1,6 +1,7 @@
 //! The icon near the clock. Lives on its own thread with a hidden window.
 use crate::engine::{Engine, Order};
 use crate::model::Health;
+use crate::popup::Popup;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -19,11 +20,12 @@ const FIRST_DEVICE: usize = 100;
 
 struct Tray {
     engine: Arc<Engine>,
-    toggle: Box<dyn Fn(bool) + Send + Sync>,
+    popup: Arc<Popup>,
 }
 
 static TRAY: OnceLock<Tray> = OnceLock::new();
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static WAS_OPEN: AtomicBool = AtomicBool::new(false);
 static ADDED: AtomicBool = AtomicBool::new(false);
 static RECREATED: OnceLock<u32> = OnceLock::new();
 
@@ -43,9 +45,8 @@ pub fn show_running_copy() -> bool {
     }
 }
 
-/// `toggle(true)` always shows the window, `toggle(false)` shows or hides it.
-pub fn start(engine: Arc<Engine>, toggle: impl Fn(bool) + Send + Sync + 'static) {
-    if TRAY.set(Tray { engine, toggle: Box::new(toggle) }).is_err() {
+pub fn start(engine: Arc<Engine>, popup: Arc<Popup>) {
+    if TRAY.set(Tray { engine, popup }).is_err() {
         return;
     }
     std::thread::spawn(|| unsafe {
@@ -123,11 +124,14 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, l: LPARA
     let Some(t) = TRAY.get() else { return unsafe { DefWindowProcW(window, msg, w, l) } };
     match msg {
         FROM_ICON => match l.0 as u32 {
-            WM_LBUTTONUP => (t.toggle)(false),
+            // The press itself takes the focus and hides the window, so what to do is decided here, not on release.
+            WM_LBUTTONDOWN => WAS_OPEN.store(t.popup.open_a_moment_ago(), Relaxed),
+            WM_LBUTTONUP if WAS_OPEN.swap(false, Relaxed) => t.popup.hide(),
+            WM_LBUTTONUP => t.popup.show(),
             WM_RBUTTONUP => menu(window, t),
             _ => {}
         },
-        SHOW => (t.toggle)(true),
+        SHOW => t.popup.show(),
         // At logon the taskbar may be late, so the icon is added again until it is there.
         WM_TIMER => put(if is_there() { NIM_MODIFY } else { NIM_ADD }),
         m if Some(&m) == RECREATED.get() => put(NIM_ADD),
@@ -159,7 +163,7 @@ fn menu(window: HWND, t: &Tray) {
         let _ = DestroyMenu(m);
         match picked {
             0 => {}
-            OPEN => (t.toggle)(true),
+            OPEN => t.popup.show(),
             EXIT => {
                 remove();
                 std::process::exit(0);
@@ -169,7 +173,7 @@ fn menu(window: HWND, t: &Tray) {
                     t.engine.order(d, if d.connected { Order::Disconnect } else { Order::Connect });
                     // The hint what to press and the result are in the window.
                     if !d.connected {
-                        (t.toggle)(true);
+                        t.popup.show();
                     }
                 }
             }

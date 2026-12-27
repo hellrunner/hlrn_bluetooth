@@ -3,6 +3,7 @@ mod bt;
 mod demo;
 mod engine;
 mod model;
+mod popup;
 mod settings;
 mod sys;
 mod theme;
@@ -41,13 +42,13 @@ fn main() -> eframe::Result {
     }
     let mut view = eframe::egui::ViewportBuilder::default()
         .with_inner_size(ui::SIZE)
-        .with_min_inner_size([360.0, 300.0])
+        .with_resizable(false)
         .with_decorations(false)
         .with_transparent(true)
         .with_icon(theme::icon());
-    if hidden {
-        // The window must be painted once before it can hide, so that happens off the screen.
-        view = view.with_position([-30000.0, -30000.0]);
+    if !demo {
+        // The window must be painted once before it can move to its corner or hide, so that happens off the screen.
+        view = view.with_position([-30000.0, -30000.0]).with_taskbar(false);
     }
     let options = eframe::NativeOptions { viewport: view, ..Default::default() };
     let result = eframe::run_native("hlrn_bluetooth", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, demo, page, hidden)))));

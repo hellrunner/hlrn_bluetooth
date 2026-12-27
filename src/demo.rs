@@ -11,7 +11,7 @@ pub fn fill(s: &mut State) {
     s.radio = Some(true);
     let mut stuck = dev(3, "Xbox Wireless Controller", Kind::Gamepad, false, None);
     stuck.connected = false;
-    s.trouble.insert(3, "Не ответило. Проверь, что оно включено и не занято телефоном или приставкой. Если не помогло, нажми \"Починить\".".into());
+    s.trouble.insert(3, "Не ответило. Проверь, что оно включено и не подключено к другому устройству. Если не помогло, нажми \"Починить\".".into());
     s.take(vec![
         dev(1, "DualSense Wireless Controller", Kind::Gamepad, true, None),
         dev(2, "WH-1000XM5", Kind::Headphones, true, Some(70)),

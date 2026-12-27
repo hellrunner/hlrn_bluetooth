@@ -6,17 +6,40 @@ use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const NAME: &str = "hlrn_bluetooth";
 
+/// The corner of the screen the window sticks to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Corner {
+    /// Left top point of a window of this size. `area` is left, top, right, bottom of the screen without the taskbar.
+    pub fn place(self, area: [i32; 4], size: [i32; 2], gap: i32) -> [i32; 2] {
+        let [left, top, right, bottom] = area;
+        let x = if matches!(self, Corner::TopLeft | Corner::BottomLeft) { left + gap } else { right - size[0] - gap };
+        let y = if matches!(self, Corner::TopLeft | Corner::TopRight) { top + gap } else { bottom - size[1] - gap };
+        // On a tiny screen the title with its buttons matters most.
+        [x.max(left), y.max(top)]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Percent, 30..=100.
     pub opacity: u8,
     pub texture: bool,
+    pub corner: Corner,
+    /// Distance from the edges of the screen, 0..=100.
+    pub gap: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { opacity: 90, texture: true }
+        Self { opacity: 75, texture: true, corner: Corner::BottomRight, gap: 12 }
     }
 }
 
@@ -30,6 +53,7 @@ impl Settings {
     pub fn load(dir: &Path) -> Self {
         let mut s: Self = std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         s.opacity = s.opacity.clamp(30, 100);
+        s.gap = s.gap.min(100);
         s
     }
 
@@ -67,10 +91,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corners() {
+        let place = |c: Corner, size| c.place([0, 40, 1000, 900], size, 12);
+        assert_eq!(place(Corner::BottomRight, [400, 540]), [588, 348]);
+        assert_eq!(place(Corner::BottomLeft, [400, 540]), [12, 348]);
+        assert_eq!(place(Corner::TopRight, [400, 540]), [588, 52]);
+        assert_eq!(place(Corner::TopLeft, [400, 540]), [12, 52]);
+        assert_eq!(place(Corner::BottomRight, [2000, 2000]), [0, 40]);
+    }
+
+    #[test]
     fn load_and_save() {
         let dir = std::env::temp_dir().join(format!("hlrn-bluetooth-{}", std::process::id()));
         assert_eq!(Settings::load(&dir), Settings::default());
-        let s = Settings { opacity: 55, texture: false };
+        let s = Settings { opacity: 55, texture: false, corner: Corner::TopLeft, gap: 0 };
         s.save(&dir);
         assert_eq!(Settings::load(&dir), s);
         std::fs::write(dir.join("settings.json"), r#"{"opacity": 3}"#).unwrap();

@@ -143,29 +143,3 @@ pub fn close_button(ui: &mut egui::Ui) -> bool {
     p.line_segment([c + egui::vec2(-d, d), c + egui::vec2(d, -d)], line);
     r.clicked()
 }
-
-/// The window has no system frame, so its edges are resized here.
-pub fn resize_edges(ctx: &egui::Context, rect: egui::Rect) {
-    use egui::{CursorIcon as C, ResizeDirection as D};
-    const EDGE: f32 = 6.0;
-    let (pos, pressed) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_pressed()));
-    let Some(p) = pos.filter(|p| rect.contains(*p)) else { return };
-    let (l, r) = (p.x < rect.left() + EDGE, p.x > rect.right() - EDGE);
-    let (t, b) = (p.y < rect.top() + EDGE, p.y > rect.bottom() - EDGE);
-    let (dir, cursor) = match (l, r, t, b) {
-        (true, _, true, _) => (D::NorthWest, C::ResizeNwSe),
-        (_, true, _, true) => (D::SouthEast, C::ResizeNwSe),
-        (_, true, true, _) => (D::NorthEast, C::ResizeNeSw),
-        (true, _, _, true) => (D::SouthWest, C::ResizeNeSw),
-        (true, ..) => (D::West, C::ResizeHorizontal),
-        (_, true, ..) => (D::East, C::ResizeHorizontal),
-        (_, _, true, _) => (D::North, C::ResizeVertical),
-        (.., true) => (D::South, C::ResizeVertical),
-        _ => return,
-    };
-    ctx.set_cursor_icon(cursor);
-    if pressed {
-        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
-    }
-}
-
