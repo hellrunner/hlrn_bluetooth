@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod bt;
+mod charge;
 mod demo;
 mod engine;
 mod model;

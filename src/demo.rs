@@ -8,6 +8,7 @@ fn dev(addr: u64, name: &str, kind: Kind, connected: bool, battery: Option<u8>) 
 
 pub fn fill(s: &mut State) {
     s.ready = true;
+    s.charge.note(&[dev(4, "", Kind::Mouse, true, Some(45))], crate::charge::now() - 7200);
     s.radio = Some(true);
     let mut stuck = dev(3, "Xbox Wireless Controller", Kind::Gamepad, false, None);
     stuck.connected = false;

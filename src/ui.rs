@@ -1,5 +1,6 @@
 //! The window: a list of devices, the "add" page and settings.
 use crate::bt::Ask;
+use crate::charge;
 use crate::engine::{Engine, Order, State};
 use crate::model::{Device, Health, addr_text};
 use crate::popup::Popup;
@@ -265,8 +266,14 @@ impl App {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.add(egui::Label::new(bold(d.name.as_str(), 15.0)).truncate());
-                        let battery = d.battery.map(|b| format!(" · {b}%")).unwrap_or_default();
-                        ui.add(egui::Label::new(RichText::new(format!("{state}{battery}")).size(12.5).color(color)).truncate()).on_hover_text(d.kind.label());
+                        let last = s.charge.last(d.addr).filter(|_| !d.connected && job.is_none());
+                        let battery = match (d.battery, last) {
+                            (Some(b), _) => format!(" · {b}%"),
+                            (None, Some(l)) => format!(" · было {}%", l.percent),
+                            _ => String::new(),
+                        };
+                        let about = last.map_or(d.kind.label().to_string(), |l| format!("Последний заряд: {}%, {}", l.percent, charge::ago(charge::now().saturating_sub(l.at))));
+                        ui.add(egui::Label::new(RichText::new(format!("{state}{battery}")).size(12.5).color(color)).truncate()).on_hover_text(about);
                     });
                 });
             });
@@ -635,6 +642,13 @@ mod tests {
         assert_eq!(a.page, Page::Devices);
         click(&mut a, &ctx, "Настройки");
         assert_eq!(a.page, Page::Settings);
+    }
+
+    #[test]
+    fn last_charge_is_shown() {
+        let (mut a, ctx) = app(Page::Devices);
+        assert!(has(&mut a, &ctx, "Подключено · 70%"));
+        assert!(has(&mut a, &ctx, "Не подключено · было 45%"));
     }
 
     #[test]

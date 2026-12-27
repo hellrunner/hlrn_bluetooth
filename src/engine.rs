@@ -1,5 +1,6 @@
 //! Keeps the state fresh and does the long jobs in the background. The window and the tray only read it and give orders.
 use crate::bt::{self, Ask};
+use crate::charge::{self, Charge};
 use crate::model::{Device, Health, tidy};
 use crate::sys::{self, Res};
 use std::collections::{HashMap, HashSet};
@@ -47,6 +48,7 @@ pub struct State {
     /// What went wrong with a device; shown on its card.
     pub trouble: HashMap<u64, String>,
     since: HashMap<u64, Instant>,
+    pub charge: Charge,
     pub message: Option<(bool, String)>,
     pub question: Option<Question>,
 }
@@ -68,6 +70,7 @@ impl State {
                 self.trouble.remove(&d.addr);
             }
         }
+        self.charge.note(&devices, charge::now());
         let paired: HashSet<u64> = devices.iter().map(|d| d.addr).collect();
         self.found.retain(|d| !paired.contains(&d.addr));
         self.devices = devices;
@@ -107,6 +110,9 @@ impl Engine {
         if demo {
             crate::demo::fill(&mut e.state());
         } else {
+            if let Some(dir) = crate::settings::data_dir() {
+                e.state().charge = Charge::load(&dir);
+            }
             let me = e.clone();
             std::thread::spawn(move || {
                 sys::init_thread();
@@ -324,6 +330,7 @@ impl Run<'_> {
     fn forget(&self) -> Res<String> {
         self.step("Удаляю...", "");
         bt::forget(self.d)?;
+        self.e.state().charge.forget(self.d.addr);
         Ok(format!("{}: удалено из Windows", self.d.name))
     }
 
