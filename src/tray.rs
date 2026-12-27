@@ -107,7 +107,7 @@ fn tip() -> String {
     if s.radio == Some(false) {
         return "Bluetooth выключен".into();
     }
-    let on: Vec<_> = s.devices.iter().filter(|d| d.connected).map(|d| d.battery.map_or(d.name.clone(), |b| format!("{} {b}%", d.name))).collect();
+    let on: Vec<_> = s.devices.iter().filter(|d| d.connected).map(|d| d.battery.map_or(d.title.clone(), |b| format!("{} {b}%", d.title))).collect();
     if on.is_empty() { "Bluetooth: ничего не подключено".into() } else { on.join("\n") }
 }
 
@@ -179,7 +179,7 @@ fn menu(window: HWND, t: &Tray) {
             let check = if d.health() == Health::Working { MF_CHECKED } else { MF_UNCHECKED };
             // LE devices can not be dropped by command.
             let gray = if d.connected && d.le { MF_GRAYED } else { MF_ENABLED };
-            let _ = AppendMenuW(m, MF_STRING | check | gray, FIRST_DEVICE + i, &HSTRING::from(d.name.replace('&', "&&")));
+            let _ = AppendMenuW(m, MF_STRING | check | gray, FIRST_DEVICE + i, &HSTRING::from(d.title.replace('&', "&&")));
         }
         if !devices.is_empty() {
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());

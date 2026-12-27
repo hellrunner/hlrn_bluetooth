@@ -1,5 +1,6 @@
 //! The user's choices, kept in settings.json, and the "start with Windows" entry.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
@@ -46,11 +47,13 @@ pub struct Settings {
     pub low_at: u8,
     /// Addresses in the order the user has put the devices; empty: connected first, then by name.
     pub order: Vec<u64>,
+    /// The user's own names, by address.
+    pub names: BTreeMap<u64, String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { opacity: 75, texture: true, corner: Corner::BottomRight, gap: 12, height: 75, wake_pad: false, low_at: 20, order: vec![] }
+        Self { opacity: 75, texture: true, corner: Corner::BottomRight, gap: 12, height: 75, wake_pad: false, low_at: 20, order: vec![], names: BTreeMap::new() }
     }
 }
 
@@ -121,7 +124,7 @@ mod tests {
     fn load_and_save() {
         let dir = std::env::temp_dir().join(format!("hlrn-bluetooth-{}", std::process::id()));
         assert_eq!(Settings::load(&dir), Settings::default());
-        let s = Settings { opacity: 55, texture: false, corner: Corner::TopLeft, gap: 0, height: 25, wake_pad: true, low_at: 0, order: vec![3, 1] };
+        let s = Settings { opacity: 55, texture: false, corner: Corner::TopLeft, gap: 0, height: 25, wake_pad: true, low_at: 0, order: vec![3, 1], names: [(3, "Мой".to_string())].into() };
         s.save(&dir);
         assert_eq!(Settings::load(&dir), s);
         std::fs::write(dir.join("settings.json"), r#"{"opacity": 3, "height": 7}"#).unwrap();

@@ -3,7 +3,7 @@ use crate::engine::State;
 use crate::model::{Device, Kind};
 
 fn dev(addr: u64, name: &str, kind: Kind, connected: bool, battery: Option<u8>) -> Device {
-    Device { id: addr.to_string(), addr, le: false, name: name.into(), kind, paired: true, connected, battery, input_ready: connected }
+    Device { id: addr.to_string(), addr, le: false, name: name.into(), title: String::new(), kind, paired: true, connected, battery, input_ready: connected }
 }
 
 pub fn fill(s: &mut State) {

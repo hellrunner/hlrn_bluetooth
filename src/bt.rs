@@ -42,7 +42,7 @@ fn device(info: &DeviceInformation, le: bool) -> Option<Device> {
     let p = info.Properties().ok()?;
     let class = (number(&p, COD_MAJOR) as u32) << 8 | (number(&p, COD_MINOR) as u32) << 2;
     let kind = Kind::guess(&name, class, number(&p, APPEARANCE));
-    Some(Device { id, addr, le, name, kind, paired: flag(&p, PAIRED), connected: flag(&p, CONNECTED), battery: None, input_ready: false })
+    Some(Device { id, addr, le, name, title: String::new(), kind, paired: flag(&p, PAIRED), connected: flag(&p, CONNECTED), battery: None, input_ready: false })
 }
 
 fn selector(le: bool, paired: bool) -> windows::core::Result<HSTRING> {

@@ -35,6 +35,14 @@ enum Start {
     Tray,
 }
 
+/// What was pressed on a device card.
+#[derive(Clone, Copy)]
+enum Click {
+    Do(Order),
+    Cancel,
+    Rename,
+}
+
 /// A device card on its way to another place.
 struct Drag {
     addr: u64,
@@ -50,6 +58,8 @@ pub struct App {
     autostart: bool,
     confirm: Option<(Device, Order)>,
     pin: String,
+    /// Address, the text being typed, and true until the field gets the cursor.
+    rename: Option<(u64, String, bool)>,
     drag: Option<Drag>,
     /// Where cards are drawn while they make room, from the top of the list. Empty when all is still.
     tops: HashMap<u64, f32>,
@@ -78,6 +88,7 @@ impl App {
         app.engine.wake_pad.store(app.settings.wake_pad, Relaxed);
         app.engine.state().low_at = app.settings.low_at;
         app.engine.state().order = app.settings.order.clone();
+        app.engine.state().set_names(&app.settings.names);
         if window != 0 && !demo {
             app.popup = Arc::new(Popup::new(window, app.engine.clone(), &app.settings, app.height()));
             tray::start(app.engine.clone(), app.popup.clone());
@@ -97,6 +108,7 @@ impl App {
             autostart: !engine.demo && settings::autostart(),
             confirm: None,
             pin: String::new(),
+            rename: None,
             drag: None,
             tops: HashMap::new(),
             moving: false,
@@ -113,7 +125,7 @@ impl App {
     fn compact(&self) -> bool {
         let s = self.engine.state();
         let calm = s.radio == Some(true) && s.jobs.is_empty() && s.question.is_none() && !matches!(s.message, Some((false, _)));
-        self.settings.height == 25 && self.page == Page::Devices && self.confirm.is_none() && calm
+        self.settings.height == 25 && self.page == Page::Devices && self.confirm.is_none() && self.rename.is_none() && calm
     }
 
     fn height(&self) -> f32 {
@@ -344,75 +356,93 @@ impl App {
         self.moving |= self.drag.is_some();
         for (d, o) in orders {
             match o {
-                Some(o @ (Order::Forget | Order::Repair)) => self.confirm = Some((d, o)),
-                Some(o) => engine.order(&d, o),
-                None => engine.cancel(d.addr),
+                Click::Do(o @ (Order::Forget | Order::Repair)) => self.confirm = Some((d, o)),
+                Click::Do(o) => engine.order(&d, o),
+                Click::Cancel => engine.cancel(d.addr),
+                Click::Rename => self.rename = Some((d.addr, d.title, true)),
             }
         }
     }
 
-    fn device(&self, ui: &mut egui::Ui, s: &State, d: &Device, orders: &mut Vec<(Device, Option<Order>)>) {
+    fn device(&self, ui: &mut egui::Ui, s: &State, d: &Device, orders: &mut Vec<(Device, Click)>) {
         let job = s.jobs.get(&d.addr);
         let stuck = s.stuck(d);
+        // Words only for what the lamp and the button can not tell.
         let (color, state) = match d.health() {
-            _ if job.is_some() => (AMBER, job.map(|j| j.text.clone()).unwrap_or_default()),
-            Health::Working => (GREEN, "Подключено".into()),
-            Health::Useless if stuck => (RED, "Связь есть, но Windows его не видит".into()),
-            Health::Useless => (AMBER, "Windows настраивает...".into()),
-            Health::Away => (DIM, "Не подключено".to_string()),
+            _ if job.is_some() => (AMBER, job.map(|j| j.text.as_str())),
+            Health::Working => (GREEN, None),
+            Health::Useless if stuck => (RED, None),
+            Health::Useless => (AMBER, Some("Windows настраивает...")),
+            Health::Away => (DIM.gamma_multiply(0.6), None),
         };
-        let mut give = |o| orders.push((d.clone(), o));
+        let mut give = |c| orders.push((d.clone(), c));
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 34.0), egui::Sense::hover());
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 40.0), egui::Sense::hover());
+                if d.connected {
+                    ui.painter().circle_filled(dot.center(), 8.0, color.gamma_multiply(0.22));
+                }
                 ui.painter().circle_filled(dot.center(), 4.5, color);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if job.is_some() {
                         if ui.button("Отмена").clicked() {
-                            give(None);
+                            give(Click::Cancel);
                         }
                     } else {
                         ui.menu_button("...", |ui| {
-                            if ui.button("Починить").on_hover_text("Удалить и сразу подключить заново").clicked() {
-                                give(Some(Order::Repair));
-                                ui.close();
+                            for (name, hint, click) in [
+                                ("Переименовать", "Только в этой программе", Click::Rename),
+                                ("Починить", "Удалить и сразу подключить заново", Click::Do(Order::Repair)),
+                                ("Забыть", "Удалить из Windows", Click::Do(Order::Forget)),
+                            ] {
+                                if ui.button(name).on_hover_text(hint).clicked() {
+                                    give(click);
+                                    ui.close();
+                                }
                             }
-                            if ui.button("Забыть").on_hover_text("Удалить из Windows").clicked() {
-                                give(Some(Order::Forget));
-                                ui.close();
-                            }
+                            ui.weak(&d.name);
                             ui.weak(addr_text(d.addr));
                         });
                         if stuck || s.trouble.contains_key(&d.addr) {
                             if ui.add(main_button("Починить")).clicked() {
-                                give(Some(Order::Repair));
+                                give(Click::Do(Order::Repair));
                             }
                         } else if !d.connected {
                             if ui.add(main_button("Подключить")).clicked() {
-                                give(Some(Order::Connect));
+                                give(Click::Do(Order::Connect));
                             }
-                        } else if !d.le && ui.button("Отключить").clicked() {
-                            // LE devices drop the link only by themselves.
-                            give(Some(Order::Disconnect));
+                        } else if d.le {
+                            // LE devices drop the link only by themselves, so there is no button.
+                            ui.label(RichText::new("На связи").size(13.0).color(GREEN));
+                        } else if ui.button("Отключить").clicked() {
+                            give(Click::Do(Order::Disconnect));
                         }
                     }
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.add(egui::Label::new(bold(d.name.as_str(), 15.0)).truncate());
-                        let last = s.charge.last(d.addr).filter(|_| !d.connected && job.is_none());
-                        let battery = match (d.battery, last) {
-                            (Some(b), _) if s.readings.get(&d.addr).is_some_and(|r| r.charging) => format!(" · {b}%, зарядка"),
-                            (Some(b), _) => format!(" · {b}%"),
-                            (None, Some(l)) => format!(" · было {}%", l.percent),
-                            _ => String::new(),
-                        };
-                        let about = last.map_or(d.kind.label().to_string(), |l| format!("Последний заряд: {}%, {}", l.percent, charge::ago(charge::now().saturating_sub(l.at))));
-                        ui.add(egui::Label::new(RichText::new(format!("{state}{battery}")).size(12.5).color(color)).truncate()).on_hover_text(about);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let last = s.charge.last(d.addr).filter(|_| !d.connected);
+                        let percent = d.battery.or(last.map(|l| l.percent));
+                        if state.is_none() && percent.is_none() {
+                            // One line: in the middle of the card.
+                            ui.add_space(9.0);
+                        }
+                        let name = bold(d.title.as_str(), 16.0).color(if d.connected { TEXT } else { DIM });
+                        ui.add(egui::Label::new(name).truncate()).on_hover_text(d.kind.label());
+                        if let Some(state) = state {
+                            ui.add(egui::Label::new(RichText::new(state).size(13.0).color(color)).truncate());
+                        } else if let Some(p) = percent {
+                            let charging = s.readings.get(&d.addr).is_some_and(|r| r.charging);
+                            let r = battery(ui, p, d.battery.is_some(), charging);
+                            if let Some(l) = last {
+                                r.on_hover_text(format!("Последний заряд, {}", charge::ago(charge::now().saturating_sub(l.at))));
+                            }
+                        }
                     });
                 });
             });
             let more = match job {
                 Some(j) => Some((TEXT, j.hint.clone())),
+                None if stuck => Some((RED, "Связь есть, но Windows его не видит.".into())),
                 None => s.trouble.get(&d.addr).map(|t| (DIM, t.clone())).or_else(|| {
                     let parts = &s.readings.get(&d.addr)?.parts;
                     Some((DIM, parts.iter().map(|(n, p)| format!("{n} {p}%")).collect::<Vec<_>>().join(" · ")))
@@ -458,7 +488,7 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.add(egui::Label::new(bold(d.name.as_str(), 15.0)).truncate());
+                            ui.add(egui::Label::new(bold(d.title.as_str(), 15.0)).truncate());
                             let text = job.map_or(d.kind.label().to_string(), |j| j.text.clone());
                             ui.label(RichText::new(text).size(12.5).color(if job.is_some() { AMBER } else { DIM }));
                         });
@@ -579,7 +609,7 @@ impl App {
             _ => ("Забыть?", "Windows забудет устройство. Чтобы вернуть, его нужно будет добавить заново.".to_string(), "Забыть"),
         };
         dialog(ctx, title, |ui| {
-            ui.label(bold(d.name.as_str(), 15.0));
+            ui.label(bold(d.title.as_str(), 15.0));
             ui.add(egui::Label::new(text).wrap());
             ui.horizontal(|ui| {
                 if ui.add(main_button(yes)).clicked() {
@@ -591,6 +621,43 @@ impl App {
                 }
             });
         });
+    }
+
+    fn rename_window(&mut self, ctx: &egui::Context) {
+        let Some((addr, mut text, fresh)) = self.rename.take() else { return };
+        // None: still typing. An empty name brings the usual one back.
+        let mut done: Option<Option<String>> = None;
+        dialog(ctx, "Как назвать?", |ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut text).char_limit(40).desired_width(280.0));
+            if fresh {
+                r.request_focus();
+            }
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.label(RichText::new("Имя меняется только в этой программе.").size(12.5).color(DIM));
+            ui.horizontal(|ui| {
+                if ui.add(main_button("Сохранить")).clicked() || enter {
+                    done = Some(Some(text.trim().to_string()));
+                }
+                if ui.button("Как было").on_hover_text("Вернуть обычное имя").clicked() {
+                    done = Some(Some(String::new()));
+                }
+                if ui.button("Отмена").clicked() {
+                    done = Some(None);
+                }
+            });
+        });
+        match done {
+            None => self.rename = Some((addr, text, false)),
+            Some(None) => {}
+            Some(Some(name)) => {
+                if name.is_empty() {
+                    self.settings.names.remove(&addr);
+                } else {
+                    self.settings.names.insert(addr, name);
+                }
+                self.engine.state().set_names(&self.settings.names);
+            }
+        }
     }
 
     fn question_window(&mut self, ctx: &egui::Context) {
@@ -681,7 +748,7 @@ impl App {
             }
         });
         egui::CentralPanel::default().frame(pad).show(ui, |ui| {
-            let asking = self.confirm.is_some() || self.engine.state().question.is_some();
+            let asking = self.confirm.is_some() || self.rename.is_some() || self.engine.state().question.is_some();
             ui.add_enabled_ui(!asking, |ui| {
                 egui::ScrollArea::vertical().id_salt(self.page as u8).auto_shrink([false, false]).show(ui, |ui| match self.page {
                     Page::Devices => self.devices_page(ui),
@@ -691,10 +758,12 @@ impl App {
             });
         });
         self.confirm_window(&ctx);
+        self.rename_window(&ctx);
         self.question_window(&ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.confirm.is_some() {
+            if self.confirm.is_some() || self.rename.is_some() {
                 self.confirm = None;
+                self.rename = None;
             } else if self.page != Page::Devices {
                 self.page = Page::Devices;
             } else {
@@ -702,6 +771,31 @@ impl App {
             }
         }
     }
+}
+
+/// A small battery and a large number. Not `live`: the last known level of a device that is away.
+fn battery(ui: &mut egui::Ui, percent: u8, live: bool, charging: bool) -> egui::Response {
+    let color = match percent {
+        _ if !live => DIM,
+        0..=20 => RED,
+        21..=40 => AMBER,
+        _ => GREEN,
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        let (r, _) = ui.allocate_exact_size(egui::vec2(27.0, 13.0), egui::Sense::hover());
+        let body = egui::Rect::from_min_max(r.min, r.max - egui::vec2(3.0, 0.0));
+        let p = ui.painter();
+        p.rect_stroke(body, 2.0, egui::Stroke::new(1.2, color), egui::StrokeKind::Inside);
+        p.rect_filled(egui::Rect::from_center_size(egui::pos2(r.right() - 1.5, r.center().y), egui::vec2(2.0, 5.0)), 0.0, color);
+        let inside = body.shrink(2.5);
+        p.rect_filled(egui::Rect::from_min_size(inside.min, egui::vec2(inside.width() * percent.min(100) as f32 / 100.0, inside.height())), 0.0, color);
+        ui.label(bold(format!("{percent}%"), 18.0).color(color));
+        if charging {
+            ui.label(RichText::new("заряжается").size(12.5).color(DIM));
+        }
+    })
+    .response
 }
 
 fn main_button(text: &str) -> egui::Button<'_> {
@@ -801,7 +895,7 @@ mod tests {
     fn everything_fits_the_window() {
         for page in [Page::Devices, Page::Add, Page::Settings] {
             let (mut a, ctx) = app(page);
-            a.engine.state().devices[0].name = "Очень длинное имя беспроводного устройства, которое не влезает".into();
+            a.engine.state().devices[0].title = "Очень длинное имя беспроводного устройства, которое не влезает".into();
             if page == Page::Add {
                 click(&mut a, &ctx, "Как это сделать?");
             }
@@ -817,7 +911,7 @@ mod tests {
         use crate::model::Kind::*;
         let (mut a, ctx) = app(Page::Devices);
         let base = a.engine.state().devices[0].clone();
-        let names = [("DualSense Wireless Controller", Gamepad), ("DualShock 4", Gamepad), ("Xbox", Gamepad), ("Pad", Gamepad), ("Buds", Headphones), ("K", Keyboard), ("TV", Tv), ("?", Other)];
+        let names = [("DualSense", Gamepad), ("DualShock 4", Gamepad), ("Xbox", Gamepad), ("Pad", Gamepad), ("Buds", Headphones), ("K", Keyboard), ("TV", Tv), ("?", Other)];
         for (name, kind) in names {
             for order in [Order::Repair, Order::Forget] {
                 a.confirm = Some((Device { name: name.into(), kind, ..base.clone() }, order));
@@ -842,7 +936,7 @@ mod tests {
         // The lowest one shows a whole device and still leads everywhere.
         frame_in(&mut a, &ctx, 135.0, vec![]);
         let shown = frame_in(&mut a, &ctx, 135.0, vec![]);
-        assert!(shown.iter().any(|(t, r)| t.starts_with("Подключено") && r.bottom() < 125.0), "{shown:?}");
+        assert!(shown.iter().any(|(t, r)| t == "65%" && r.bottom() < 125.0), "{shown:?}");
         assert!(!shown.iter().any(|(t, _)| t.starts_with("Bluetooth")));
         click(&mut a, &ctx, "+");
         assert_eq!((a.page, a.height()), (Page::Add, ROOMY));
@@ -869,7 +963,7 @@ mod tests {
         let shown = frame(&mut a, &ctx, vec![]);
         let start = names(&a);
         let y = |name: &str| shown.iter().find(|(t, _)| t == name).unwrap().1.center().y;
-        let (from, to) = (egui::pos2(150.0, y("DualSense Wireless Controller")), egui::pos2(150.0, y("MX Master 3S") + 20.0));
+        let (from, to) = (egui::pos2(150.0, y("DualSense")), egui::pos2(150.0, y("MX Master 3S") + 20.0));
         frame(&mut a, &ctx, vec![Event::PointerMoved(from)]);
         frame(&mut a, &ctx, vec![mouse(from, true)]);
         for i in 0..=30 {
@@ -877,7 +971,7 @@ mod tests {
         }
         // Still in hand: the card follows the mouse.
         let held = frame(&mut a, &ctx, vec![]);
-        let card = held.iter().find(|(t, _)| t == "DualSense Wireless Controller").unwrap().1;
+        let card = held.iter().find(|(t, _)| t == "DualSense").unwrap().1;
         assert!((card.center().y - to.y).abs() < 2.0, "{card:?} {to:?}");
         frame(&mut a, &ctx, vec![mouse(to, false)]);
         for _ in 0..60 {
@@ -896,10 +990,32 @@ mod tests {
     fn a_click_does_not_move_anything() {
         let (mut a, ctx) = app(Page::Devices);
         let start = names(&a);
-        click(&mut a, &ctx, "DualSense Wireless Controller");
+        click(&mut a, &ctx, "DualSense");
         click(&mut a, &ctx, "Отключить");
         assert_eq!((names(&a), a.settings.order.len()), (start, 0));
         assert!(a.engine.state().message.is_some());
+    }
+
+    #[test]
+    fn devices_are_renamed() {
+        let (mut a, ctx) = app(Page::Devices);
+        assert!(has(&mut a, &ctx, "DualSense") && !has(&mut a, &ctx, "Wireless Controller"));
+        let start = |a: &mut App| a.rename = Some((1, "DualSense".into(), true));
+        start(&mut a);
+        frame(&mut a, &ctx, vec![]);
+        frame(&mut a, &ctx, vec![Event::Text(" синий".into())]);
+        click(&mut a, &ctx, "Сохранить");
+        assert!(a.rename.is_none() && has(&mut a, &ctx, "DualSense синий"));
+        // The name survives a refresh and is used in messages.
+        let list = a.engine.state().devices.clone();
+        a.engine.state().take(list);
+        assert_eq!((a.engine.state().devices[0].title.as_str(), a.settings.names[&1].as_str()), ("DualSense синий", "DualSense синий"));
+        start(&mut a);
+        click(&mut a, &ctx, "Как было");
+        assert!(a.settings.names.is_empty() && !has(&mut a, &ctx, "синий"));
+        start(&mut a);
+        click(&mut a, &ctx, "Отмена");
+        assert!(a.rename.is_none() && a.settings.names.is_empty());
     }
 
     #[test]
@@ -948,9 +1064,9 @@ mod tests {
     #[test]
     fn last_charge_is_shown() {
         let (mut a, ctx) = app(Page::Devices);
-        assert!(has(&mut a, &ctx, "Подключено · 70%"));
+        assert!(has(&mut a, &ctx, "70%"));
         assert!(has(&mut a, &ctx, "Левый 80% · Правый 70% · Кейс 50%"));
-        assert!(has(&mut a, &ctx, "Не подключено · было 45%"));
+        assert!(has(&mut a, &ctx, "45%"));
     }
 
     #[test]

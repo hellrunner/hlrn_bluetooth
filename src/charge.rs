@@ -107,7 +107,7 @@ mod tests {
     use crate::model::Kind;
 
     fn dev(battery: Option<u8>) -> Device {
-        Device { id: String::new(), addr: 7, le: false, name: "x".into(), kind: Kind::Headphones, paired: true, connected: battery.is_some(), battery, input_ready: false }
+        Device { id: String::new(), addr: 7, le: false, name: "x".into(), title: String::new(), kind: Kind::Headphones, paired: true, connected: battery.is_some(), battery, input_ready: false }
     }
 
     #[test]

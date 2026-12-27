@@ -88,6 +88,8 @@ pub struct Device {
     pub addr: u64,
     pub le: bool,
     pub name: String,
+    /// What the user sees: their own name for it or a shortened one.
+    pub title: String,
     pub kind: Kind,
     pub paired: bool,
     pub connected: bool,
@@ -176,6 +178,12 @@ pub fn tidy(mut list: Vec<Device>) -> Vec<Device> {
     list
 }
 
+/// Drops the words that only take up room.
+pub fn short_name(name: &str) -> &str {
+    let cut = name.strip_suffix("Wireless Controller").map(str::trim_end).filter(|s| !s.is_empty());
+    cut.unwrap_or(name)
+}
+
 /// Puts devices the way the user did; unknown ones stay after them in their own order.
 pub fn arrange(list: &mut [Device], order: &[u64]) {
     list.sort_by_key(|d| order.iter().position(|a| *a == d.addr).unwrap_or(usize::MAX));
@@ -186,7 +194,7 @@ mod tests {
     use super::*;
 
     fn dev(name: &str, addr: u64, le: bool, connected: bool) -> Device {
-        Device { id: String::new(), addr, le, name: name.into(), kind: Kind::guess(name, 0, 0), paired: true, connected, battery: None, input_ready: false }
+        Device { id: String::new(), addr, le, name: name.into(), title: String::new(), kind: Kind::guess(name, 0, 0), paired: true, connected, battery: None, input_ready: false }
     }
 
     #[test]
@@ -220,6 +228,14 @@ mod tests {
         d.connected = false;
         assert_eq!(d.health(), Health::Away);
         assert_eq!(dev("MDR", 1, false, true).health(), Health::Working);
+    }
+
+    #[test]
+    fn short_names() {
+        assert_eq!(short_name("DualSense Wireless Controller"), "DualSense");
+        assert_eq!(short_name("Xbox Wireless Controller"), "Xbox");
+        assert_eq!(short_name("Wireless Controller"), "Wireless Controller");
+        assert_eq!(short_name("MDR-1ABT"), "MDR-1ABT");
     }
 
     #[test]

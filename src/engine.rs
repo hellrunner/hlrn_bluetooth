@@ -1,10 +1,10 @@
 //! Keeps the state fresh and does the long jobs in the background. The window and the tray only read it and give orders.
 use crate::bt::{self, Ask};
 use crate::charge::{self, Alarm, Charge};
-use crate::model::{Device, Health, arrange, tidy};
+use crate::model::{Device, Health, arrange, short_name, tidy};
 use crate::power::{Reading, Way};
 use crate::sys::{self, Res};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -54,6 +54,8 @@ pub struct State {
     pub readings: HashMap<u64, Reading>,
     /// See Settings::order.
     pub order: Vec<u64>,
+    /// See Settings::names.
+    names: BTreeMap<u64, String>,
     pub low_at: u8,
     alarm: Alarm,
     /// Notifications for the tray to show: title and text.
@@ -73,6 +75,7 @@ impl State {
         self.readings.retain(|a, _| devices.iter().any(|d| d.addr == *a && d.connected));
         for d in &mut devices {
             // The device itself knows better than Windows.
+            d.title = self.title(d);
             d.battery = self.readings.get(&d.addr).map(|r| r.percent).or(d.battery);
         }
         self.since.retain(|a, _| devices.iter().any(|d| d.addr == *a && d.connected));
@@ -102,16 +105,29 @@ impl State {
             let Some(percent) = d.battery.filter(|_| d.connected) else { continue };
             let charging = self.readings.get(&d.addr).is_some_and(|r| r.charging);
             if self.alarm.check(d.addr, percent, charging, self.low_at) {
-                self.notices.push(low_notice(&d.name, percent));
+                self.notices.push(low_notice(&d.title, percent));
             }
         }
     }
 
-    pub fn see(&mut self, d: Device) {
+    fn title(&self, d: &Device) -> String {
+        self.names.get(&d.addr).cloned().unwrap_or_else(|| short_name(&d.name).to_string())
+    }
+
+    pub fn set_names(&mut self, names: &BTreeMap<u64, String>) {
+        self.names = names.clone();
+        let titles: Vec<String> = self.devices.iter().map(|d| self.title(d)).collect();
+        for (d, t) in self.devices.iter_mut().zip(titles) {
+            d.title = t;
+        }
+    }
+
+    pub fn see(&mut self, mut d: Device) {
         // Nameless ones are mostly phones and trackers with changing addresses.
         if d.name.is_empty() || self.devices.iter().any(|p| p.addr == d.addr) {
             return;
         }
+        d.title = self.title(&d);
         // A device with both radios is paired through the classic one.
         self.found.retain(|f| f.id != d.id);
         self.found.push(d);
@@ -327,13 +343,13 @@ impl Engine {
             s.jobs.remove(&d.addr);
             match result {
                 // Repair was stopped after the old pairing had gone.
-                Err(text) if order == Order::Repair && !s.devices.iter().any(|p| p.addr == d.addr) => s.message = Some((false, format!("{}: {text}", d.name))),
+                Err(text) if order == Order::Repair && !s.devices.iter().any(|p| p.addr == d.addr) => s.message = Some((false, format!("{}: {text}", d.title))),
                 _ if cancel.load(Relaxed) => {}
                 Ok(text) => s.message = Some((true, text)),
                 Err(text) if s.devices.iter().any(|p| p.addr == d.addr) => {
                     s.trouble.insert(d.addr, text);
                 }
-                Err(text) => s.message = Some((false, format!("{}: {text}", d.name))),
+                Err(text) => s.message = Some((false, format!("{}: {text}", d.title))),
             }
             drop(s);
             me.repaint();
@@ -387,7 +403,7 @@ impl Run<'_> {
             }
         }
         if self.wait(if d.kind.is_input() { 30 } else { 15 }, |d| d.health() == Health::Working) {
-            return Ok(format!("{}: подключено", d.name));
+            return Ok(format!("{}: подключено", d.title));
         }
         Err(if self.linked() {
             "Связь есть, но Windows не создала устройство. Поможет \"Починить\"."
@@ -405,7 +421,7 @@ impl Run<'_> {
         }
         let dropped = sys::drop_link(d.addr);
         if self.wait(6, |d| !d.connected) {
-            return Ok(format!("{}: отключено", d.name));
+            return Ok(format!("{}: отключено", d.title));
         }
         dropped?;
         Err("Устройство сразу подключилось снова. Выключи его кнопкой.".into())
@@ -415,7 +431,7 @@ impl Run<'_> {
         self.step("Удаляю...", "");
         bt::forget(self.d)?;
         self.e.state().charge.forget(self.d.addr);
-        Ok(format!("{}: удалено из Windows", self.d.name))
+        Ok(format!("{}: удалено из Windows", self.d.title))
     }
 
     fn repair(&self) -> Res<String> {
@@ -459,7 +475,7 @@ impl Run<'_> {
 
     fn join(&self, id: &str) -> Res<String> {
         let d = self.d;
-        let (e, name, cancel) = (self.e.clone(), d.name.clone(), self.cancel.clone());
+        let (e, name, cancel) = (self.e.clone(), d.title.clone(), self.cancel.clone());
         let asked = self.e.clone();
         let result = bt::pair(id, move |ask| {
             let (tx, rx) = channel();
@@ -482,11 +498,11 @@ impl Run<'_> {
         result?;
         self.step("Почти готово...", "Windows настраивает устройство.");
         if self.wait(20, |d| d.health() == Health::Working) {
-            Ok(format!("{}: подключено", d.name))
+            Ok(format!("{}: подключено", d.title))
         } else if self.linked() {
             Err("Связь есть, но Windows ещё не создала устройство. Подожди или нажми \"Починить\".".into())
         } else {
-            Ok(format!("{}: добавлено. {}", d.name, d.wake_hint()))
+            Ok(format!("{}: добавлено. {}", d.title, d.wake_hint()))
         }
     }
 }
@@ -497,7 +513,7 @@ mod tests {
     use crate::model::Kind;
 
     fn dev(name: &str, addr: u64, le: bool, connected: bool, input_ready: bool) -> Device {
-        Device { id: format!("{addr}{le}"), addr, le, name: name.into(), kind: Kind::Gamepad, paired: true, connected, battery: None, input_ready }
+        Device { id: format!("{addr}{le}"), addr, le, name: name.into(), title: String::new(), kind: Kind::Gamepad, paired: true, connected, battery: None, input_ready }
     }
 
     #[test]
