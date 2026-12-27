@@ -4,12 +4,16 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::Win32::Devices::Bluetooth::*;
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows::Win32::Devices::HumanInterfaceDevice::*;
 use windows::Win32::Devices::Properties::DEVPROPTYPE;
-use windows::Win32::Foundation::{CloseHandle, DEVPROPKEY, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, DEVPROPKEY, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::*;
+use windows::Win32::Networking::WinSock::*;
+use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile};
 use windows::Win32::System::Com::*;
-use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW, SW_SHOWNORMAL};
 use windows::core::{GUID, HSTRING, PCWSTR, w};
@@ -138,6 +142,14 @@ fn battery(id: &str) -> Option<u8> {
     (r == CR_SUCCESS && len == 1 && value <= 100).then_some(value)
 }
 
+/// From an id like `..._VID&0002054C_PID&0CE6\...`: the vendor is the last four digits.
+fn vendor_product(id: &str) -> Option<(u16, u16)> {
+    let hex = |s: &str| u16::from_str_radix(s, 16).ok();
+    let (_, v) = id.split_once("_VID&")?;
+    let (_, p) = id.split_once("_PID&")?;
+    Some((hex(v.get(4..8)?)?, hex(p.get(..4)?)?))
+}
+
 /// One look at the device tree, enough for all devices.
 pub struct Tree {
     /// Bluetooth nodes that own a live input device.
@@ -158,9 +170,137 @@ impl Tree {
         self.inputs.iter().any(|i| i.contains(&a))
     }
 
+    /// Who made it and which model: Windows writes both into the ids of classic devices.
+    pub fn vendor_product(&self, addr: u64) -> Option<(u16, u16)> {
+        let a = addr_hex(addr);
+        self.nodes.iter().filter(|n| n.contains(&a)).find_map(|n| vendor_product(n))
+    }
+
     pub fn battery(&self, addr: u64) -> Option<u8> {
         let a = addr_hex(addr);
         self.nodes.iter().filter(|n| n.contains(&a)).find_map(|n| battery(n))
+    }
+}
+
+// ---------- Input devices ----------
+
+pub fn hid_paths() -> Vec<String> {
+    unsafe {
+        let guid = HidD_GetHidGuid();
+        let mut len = 0;
+        if CM_Get_Device_Interface_List_SizeW(&mut len, &guid, PCWSTR::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
+            return vec![];
+        }
+        let mut buf = vec![0u16; len as usize + 256];
+        if CM_Get_Device_Interface_ListW(&guid, PCWSTR::null(), &mut buf, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
+            return vec![];
+        }
+        buf.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+    }
+}
+
+/// Is this input device the Bluetooth device with this address?
+pub fn hid_belongs(path: &str, addr: u64) -> bool {
+    // \\?\hid#A#B#{interface} is the device HID\A\B
+    let id: Vec<&str> = path.trim_start_matches(r"\\?\").split('#').take(3).collect();
+    parent_id(&id.join("\\")).is_some_and(|p| p.contains(&addr_hex(addr)))
+}
+
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+pub struct Hid {
+    file: Handle,
+    input: usize,
+    feature: usize,
+}
+
+impl Hid {
+    /// Shares the device with everyone, so games do not notice.
+    pub fn open(path: &str) -> Option<Self> {
+        unsafe {
+            let rights = GENERIC_READ.0 | GENERIC_WRITE.0;
+            let file = Handle(CreateFileW(&HSTRING::from(path), rights, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None).ok()?);
+            let mut data = PHIDP_PREPARSED_DATA::default();
+            if HidD_GetPreparsedData(file.0, &mut data) == 0 {
+                return None;
+            }
+            let mut caps = HIDP_CAPS::default();
+            let ok = HidP_GetCaps(data, &mut caps) == HIDP_STATUS_SUCCESS;
+            let _ = HidD_FreePreparsedData(data);
+            ok.then_some(Self { file, input: caps.InputReportByteLength as usize, feature: caps.FeatureReportByteLength as usize })
+        }
+    }
+
+    pub fn feature(&self, id: u8) -> Option<Vec<u8>> {
+        let mut b = vec![0u8; self.feature.max(64)];
+        b[0] = id;
+        unsafe { HidD_GetFeature(self.file.0, b.as_mut_ptr() as *mut c_void, b.len() as u32) != 0 }.then_some(b)
+    }
+
+    pub fn read(&self, wait: std::time::Duration) -> Option<Vec<u8>> {
+        let mut b = vec![0u8; self.input.max(1)];
+        unsafe {
+            let event = Handle(CreateEventW(None, true, false, None).ok()?);
+            let mut o = OVERLAPPED { hEvent: event.0, ..Default::default() };
+            // Err is the normal "pending" here; a real failure shows up below.
+            let _ = ReadFile(self.file.0, Some(&mut b), None, Some(&mut o));
+            if WaitForSingleObject(event.0, wait.as_millis() as u32) != WAIT_OBJECT_0 {
+                let _ = CancelIoEx(self.file.0, Some(&o));
+            }
+            // Waits until Windows lets go of the buffer, also after a cancel.
+            let mut n = 0;
+            GetOverlappedResult(self.file.0, &o, &mut n, true).ok()?;
+            b.truncate(n as usize);
+        }
+        Some(b)
+    }
+}
+
+// ---------- Serial link over Bluetooth ----------
+
+pub struct Rfcomm(SOCKET);
+
+impl Drop for Rfcomm {
+    fn drop(&mut self) {
+        unsafe {
+            closesocket(self.0);
+        }
+    }
+}
+
+impl Rfcomm {
+    pub fn connect(addr: u64, service: GUID) -> Res<Self> {
+        unsafe {
+            let mut data = WSADATA::default();
+            // Counted by Windows; the program keeps it until it exits.
+            if WSAStartup(0x0202, &mut data) != 0 {
+                return Err("Windows не дала открыть соединение".into());
+            }
+            let s = Self(socket(AF_BTH as i32, SOCK_STREAM, BTHPROTO_RFCOMM as i32).map_err(err)?);
+            let limit = 3000u32.to_ne_bytes();
+            setsockopt(s.0, SOL_SOCKET, SO_RCVTIMEO, Some(&limit));
+            let to = SOCKADDR_BTH { addressFamily: AF_BTH, btAddr: addr, serviceClassId: service, port: 0 };
+            if connect(s.0, &to as *const _ as *const SOCKADDR, size_of::<SOCKADDR_BTH>() as i32) != 0 {
+                return Err(format!("наушники не ответили (код {})", WSAGetLastError().0));
+            }
+            Ok(s)
+        }
+    }
+
+    /// None: closed or silent for three seconds.
+    pub fn read(&self) -> Option<Vec<u8>> {
+        let mut b = vec![0u8; 512];
+        let n = unsafe { recv(self.0, &mut b, SEND_RECV_FLAGS(0)) };
+        b.truncate(usize::try_from(n).ok().filter(|n| *n > 0)?);
+        Some(b)
     }
 }
 
@@ -209,6 +349,13 @@ pub fn audio_link(addr: u64, connect: bool) -> Res<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vendor_from_id() {
+        assert_eq!(vendor_product(r"BTHENUM\{00001124-0000}_VID&0002054C_PID&0CE6\7&0&A0B1C2D3E4F5_C0"), Some((0x054C, 0x0CE6)));
+        assert_eq!(vendor_product(r"BTHENUM\{0000110B-0000}_VID&0001004C_PID&2014\7&0&A0B1C2D3E4F5_C0"), Some((0x004C, 0x2014)));
+        assert_eq!(vendor_product(r"BTHENUM\{0000110B-0000}_LOCALMFG&000A\7&0"), None);
+    }
 
     /// Reads this computer, changes nothing: `build.ps1 test -- --ignored --nocapture`
     #[test]

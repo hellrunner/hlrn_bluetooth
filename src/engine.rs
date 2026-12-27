@@ -2,6 +2,7 @@
 use crate::bt::{self, Ask};
 use crate::charge::{self, Charge};
 use crate::model::{Device, Health, tidy};
+use crate::power::{Reading, Way};
 use crate::sys::{self, Res};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -49,6 +50,8 @@ pub struct State {
     pub trouble: HashMap<u64, String>,
     since: HashMap<u64, Instant>,
     pub charge: Charge,
+    /// Battery levels asked from the devices themselves.
+    pub readings: HashMap<u64, Reading>,
     pub message: Option<(bool, String)>,
     pub question: Option<Question>,
 }
@@ -59,8 +62,13 @@ impl State {
         d.health() == Health::Useless && self.since.get(&d.addr).is_some_and(|t| t.elapsed() > SETTLE)
     }
 
-    pub fn take(&mut self, devices: Vec<Device>) {
+    pub fn take(&mut self, mut devices: Vec<Device>) {
         let now = Instant::now();
+        self.readings.retain(|a, _| devices.iter().any(|d| d.addr == *a && d.connected));
+        for d in &mut devices {
+            // The device itself knows better than Windows.
+            d.battery = self.readings.get(&d.addr).map(|r| r.percent).or(d.battery);
+        }
         self.since.retain(|a, _| devices.iter().any(|d| d.addr == *a && d.connected));
         for d in &devices {
             if d.connected {
@@ -95,6 +103,7 @@ pub struct Engine {
     searching: AtomicBool,
     painter: Box<dyn Fn() + Send + Sync>,
     pub demo: bool,
+    pub wake_pad: AtomicBool,
 }
 
 impl Engine {
@@ -106,6 +115,7 @@ impl Engine {
             searching: AtomicBool::new(false),
             painter: Box::new(repaint),
             demo,
+            wake_pad: AtomicBool::new(false),
         });
         if demo {
             crate::demo::fill(&mut e.state());
@@ -113,6 +123,15 @@ impl Engine {
             if let Some(dir) = crate::settings::data_dir() {
                 e.state().charge = Charge::load(&dir);
             }
+            let me = e.clone();
+            std::thread::spawn(move || {
+                sys::init_thread();
+                let mut next = HashMap::new();
+                loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    me.measure(&mut next);
+                }
+            });
             let me = e.clone();
             std::thread::spawn(move || {
                 sys::init_thread();
@@ -154,6 +173,43 @@ impl Engine {
         s.ready = true;
         drop(s);
         self.repaint();
+    }
+
+    /// Asks connected devices for their battery, each at its own pace.
+    fn measure(&self, next: &mut HashMap<u64, Instant>) {
+        let due: Vec<Device> = {
+            let s = self.state();
+            next.retain(|a, _| s.since.contains_key(a));
+            // A fresh link is left alone: hlrn_ps5_gamepad, for one, must get the pad first.
+            let settled = |d: &&Device| s.since.get(&d.addr).is_some_and(|t| t.elapsed() > SETTLE) && !s.jobs.contains_key(&d.addr);
+            s.devices.iter().filter(settled).filter(|d| next.get(&d.addr).is_none_or(|t| *t <= Instant::now())).cloned().collect()
+        };
+        if due.is_empty() {
+            return;
+        }
+        let tree = sys::Tree::read();
+        for d in due {
+            let Some(way) = Way::of(&d, &tree) else {
+                next.insert(d.addr, Instant::now() + Duration::from_secs(600));
+                continue;
+            };
+            let wake = self.wake_pad.load(Relaxed);
+            let read = std::panic::catch_unwind(|| way.read(&d, wake));
+            // While nobody looks, there is no hurry.
+            let slower = if self.visible.load(Relaxed) { 1 } else { 4 };
+            next.insert(d.addr, Instant::now() + way.pause() * slower);
+            let mut s = self.state();
+            if let Ok(Ok(r)) = read
+                && let Some(shown) = s.devices.iter_mut().find(|x| x.addr == d.addr && x.connected)
+            {
+                shown.battery = Some(r.percent);
+                s.readings.insert(d.addr, r);
+                let s = &mut *s;
+                s.charge.note(&s.devices, charge::now());
+            }
+            drop(s);
+            self.repaint();
+        }
     }
 
     fn say(&self, good: bool, text: impl Into<String>) {
@@ -427,6 +483,16 @@ mod tests {
         assert!(s.stuck(&d));
         s.take(vec![dev("pad", 1, false, false, false)]);
         assert!(s.since.is_empty());
+    }
+
+    #[test]
+    fn own_reading_wins_until_disconnect() {
+        let mut s = State::default();
+        s.readings.insert(1, Reading { percent: 55, ..Default::default() });
+        s.take(vec![dev("pad", 1, false, true, true)]);
+        assert_eq!(s.devices[0].battery, Some(55));
+        s.take(vec![dev("pad", 1, false, false, false)]);
+        assert_eq!((s.devices[0].battery, s.charge.last(1).map(|l| l.percent)), (None, Some(55)));
     }
 
     #[test]

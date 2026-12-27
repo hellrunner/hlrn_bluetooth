@@ -35,11 +35,13 @@ pub struct Settings {
     pub corner: Corner,
     /// Distance from the edges of the screen, 0..=100.
     pub gap: u8,
+    /// Switch PlayStation pads to full reports to learn their battery.
+    pub wake_pad: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { opacity: 75, texture: true, corner: Corner::BottomRight, gap: 12 }
+        Self { opacity: 75, texture: true, corner: Corner::BottomRight, gap: 12, wake_pad: false }
     }
 }
 
@@ -104,7 +106,7 @@ mod tests {
     fn load_and_save() {
         let dir = std::env::temp_dir().join(format!("hlrn-bluetooth-{}", std::process::id()));
         assert_eq!(Settings::load(&dir), Settings::default());
-        let s = Settings { opacity: 55, texture: false, corner: Corner::TopLeft, gap: 0 };
+        let s = Settings { opacity: 55, texture: false, corner: Corner::TopLeft, gap: 0, wake_pad: true };
         s.save(&dir);
         assert_eq!(Settings::load(&dir), s);
         std::fs::write(dir.join("settings.json"), r#"{"opacity": 3}"#).unwrap();

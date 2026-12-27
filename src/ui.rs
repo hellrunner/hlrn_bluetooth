@@ -59,6 +59,7 @@ impl App {
             _ => 0,
         };
         let mut app = Self::build(&ctx, engine, page);
+        app.engine.wake_pad.store(app.settings.wake_pad, Relaxed);
         if window != 0 && !demo {
             app.popup = Arc::new(Popup::new(window, app.engine.clone(), &app.settings));
             tray::start(app.engine.clone(), app.popup.clone());
@@ -268,6 +269,7 @@ impl App {
                         ui.add(egui::Label::new(bold(d.name.as_str(), 15.0)).truncate());
                         let last = s.charge.last(d.addr).filter(|_| !d.connected && job.is_none());
                         let battery = match (d.battery, last) {
+                            (Some(b), _) if s.readings.get(&d.addr).is_some_and(|r| r.charging) => format!(" · {b}%, зарядка"),
                             (Some(b), _) => format!(" · {b}%"),
                             (None, Some(l)) => format!(" · было {}%", l.percent),
                             _ => String::new(),
@@ -279,7 +281,10 @@ impl App {
             });
             let more = match job {
                 Some(j) => Some((TEXT, j.hint.clone())),
-                None => s.trouble.get(&d.addr).map(|t| (DIM, t.clone())),
+                None => s.trouble.get(&d.addr).map(|t| (DIM, t.clone())).or_else(|| {
+                    let parts = &s.readings.get(&d.addr)?.parts;
+                    Some((DIM, parts.iter().map(|(n, p)| format!("{n} {p}%")).collect::<Vec<_>>().join(" · ")))
+                }),
             };
             if let Some((color, text)) = more.filter(|(_, t)| !t.is_empty()) {
                 ui.add(egui::Label::new(RichText::new(text).size(13.0).color(color)).wrap());
@@ -368,6 +373,13 @@ impl App {
             });
         });
         let s = &mut self.settings;
+        card(ui, |ui| {
+            line(ui, "Всегда читать заряд PlayStation", |ui| {
+                ui.checkbox(&mut s.wake_pad, "");
+            });
+            ui.add(egui::Label::new(RichText::new("Включи, если у геймпада нет процента. Некоторые старые игры без Steam могут перестать его видеть до переподключения.").size(12.5).color(DIM)).wrap());
+        });
+        self.engine.wake_pad.store(s.wake_pad, Relaxed);
         let before = s.corner;
         card(ui, |ui| {
             ui.label("Где показывать окно");
@@ -648,6 +660,7 @@ mod tests {
     fn last_charge_is_shown() {
         let (mut a, ctx) = app(Page::Devices);
         assert!(has(&mut a, &ctx, "Подключено · 70%"));
+        assert!(has(&mut a, &ctx, "Левый 80% · Правый 70% · Кейс 50%"));
         assert!(has(&mut a, &ctx, "Не подключено · было 45%"));
     }
 

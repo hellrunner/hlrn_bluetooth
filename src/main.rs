@@ -5,6 +5,7 @@ mod demo;
 mod engine;
 mod model;
 mod popup;
+mod power;
 mod settings;
 mod sys;
 mod theme;
@@ -33,8 +34,18 @@ fn main() -> eframe::Result {
             }
             return Ok(());
         }
+        // How each connected device is asked for its battery, and what it said.
+        ["--battery"] => {
+            sys::init_thread();
+            let tree = sys::Tree::read();
+            for d in bt::paired().unwrap_or_default().iter().filter(|d| d.connected) {
+                let way = power::Way::of(d, &tree);
+                println!("{}: Windows {:?}, {way:?} -> {:?}", d.name, d.battery, way.map(|w| w.read(d, false)));
+            }
+            return Ok(());
+        }
         _ => {
-            println!("--hidden | --list | --demo [add|settings]");
+            println!("--hidden | --list | --battery | --demo [add|settings]");
             return Ok(());
         }
     };

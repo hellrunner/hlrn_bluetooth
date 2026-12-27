@@ -13,9 +13,10 @@ pub fn fill(s: &mut State) {
     let mut stuck = dev(3, "Xbox Wireless Controller", Kind::Gamepad, false, None);
     stuck.connected = false;
     s.trouble.insert(3, "Не ответило. Проверь, что оно включено и не подключено к другому устройству. Если не помогло, нажми \"Починить\".".into());
+    s.readings.insert(2, crate::power::Reading { percent: 70, charging: false, parts: vec![("Левый", 80), ("Правый", 70), ("Кейс", 50)] });
     s.take(vec![
-        dev(1, "DualSense Wireless Controller", Kind::Gamepad, true, None),
-        dev(2, "WH-1000XM5", Kind::Headphones, true, Some(70)),
+        dev(1, "DualSense Wireless Controller", Kind::Gamepad, true, Some(65)),
+        dev(2, "AirPods Pro", Kind::Headphones, true, Some(70)),
         stuck,
         dev(4, "MX Master 3S", Kind::Mouse, false, None),
     ]);
