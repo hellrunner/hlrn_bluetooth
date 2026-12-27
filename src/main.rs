@@ -1,0 +1,60 @@
+#![windows_subsystem = "windows"]
+mod bt;
+mod demo;
+mod engine;
+mod model;
+mod settings;
+mod sys;
+mod theme;
+mod tray;
+mod ui;
+
+use ui::Page;
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (demo, page, hidden) = match args[..] {
+        [] => (false, Page::Devices, false),
+        // From autostart: straight to the tray.
+        ["--hidden"] => (false, Page::Devices, true),
+        ["--demo"] => (true, Page::Devices, false),
+        ["--demo", "add"] => (true, Page::Add, false),
+        ["--demo", "settings"] => (true, Page::Settings, false),
+        // For checks: what the program sees, without a window.
+        ["--list"] => {
+            sys::init_thread();
+            match bt::paired().map(|l| serde_json::to_string_pretty(&l)) {
+                Ok(Ok(s)) => println!("{s}"),
+                Ok(Err(e)) => println!("error: {e}"),
+                Err(e) => println!("error: {e}"),
+            }
+            return Ok(());
+        }
+        _ => {
+            println!("--hidden | --list | --demo [add|settings]");
+            return Ok(());
+        }
+    };
+    if !demo && tray::show_running_copy() {
+        return Ok(());
+    }
+    let mut view = eframe::egui::ViewportBuilder::default()
+        .with_inner_size(ui::SIZE)
+        .with_min_inner_size([360.0, 300.0])
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_icon(theme::icon());
+    if hidden {
+        // The window must be painted once before it can hide, so that happens off the screen.
+        view = view.with_position([-30000.0, -30000.0]);
+    }
+    let options = eframe::NativeOptions { viewport: view, ..Default::default() };
+    let result = eframe::run_native("hlrn_bluetooth", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, demo, page, hidden)))));
+    tray::remove();
+    if let Err(e) = &result {
+        // There is no console, so without this the program would just not appear.
+        sys::show_error(&format!("Окно не открылось. Скорее всего, нужен свежий драйвер видеокарты (OpenGL 2.0 или новее).\n\n{e}"));
+    }
+    result
+}
