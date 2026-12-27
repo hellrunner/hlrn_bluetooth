@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-pub const SIZE: [f32; 2] = [400.0, 540.0];
+pub const SIZE: [f32; 2] = [400.0, 270.0];
 const GREEN: Color32 = Color32::from_rgb(120, 178, 110);
 const AMBER: Color32 = Color32::from_rgb(222, 160, 72);
 
@@ -598,8 +598,13 @@ mod tests {
         (App::build(&ctx, Engine::start(true, || {}), page), ctx)
     }
 
-    /// Draws one frame and returns every text with its place.
+    /// A tall window, so that nothing is scrolled away.
     fn frame(app: &mut App, ctx: &egui::Context, events: Vec<Event>) -> Vec<(String, Rect)> {
+        frame_in(app, ctx, 900.0, events)
+    }
+
+    /// Draws one frame and returns every text with its place.
+    fn frame_in(app: &mut App, ctx: &egui::Context, height: f32, events: Vec<Event>) -> Vec<(String, Rect)> {
         fn texts(s: &Shape, v: &mut Vec<(String, Rect)>) {
             match s {
                 Shape::Vec(l) => l.iter().for_each(|s| texts(s, v)),
@@ -607,7 +612,7 @@ mod tests {
                 _ => {}
             }
         }
-        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(SIZE[0], SIZE[1]))), events, ..Default::default() };
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(SIZE[0], height))), events, ..Default::default() };
         let out = ctx.run_ui(input, |ui| app.draw(ui));
         let mut v = vec![];
         out.shapes.iter().for_each(|s| texts(&s.shape, &mut v));
@@ -642,6 +647,39 @@ mod tests {
                 assert!(r.left() >= 0.0 && r.right() <= SIZE[0], "{page:?}: {t} {r:?}");
             }
         }
+    }
+
+    #[test]
+    fn dialogs_fit_the_window() {
+        use crate::model::Kind::*;
+        let (mut a, ctx) = app(Page::Devices);
+        let base = a.engine.state().devices[0].clone();
+        let names = [("DualSense Wireless Controller", Gamepad), ("DualShock 4", Gamepad), ("Xbox", Gamepad), ("Pad", Gamepad), ("Buds", Headphones), ("K", Keyboard), ("TV", Tv), ("?", Other)];
+        for (name, kind) in names {
+            for order in [Order::Repair, Order::Forget] {
+                a.confirm = Some((Device { name: name.into(), kind, ..base.clone() }, order));
+                for _ in 0..3 {
+                    frame_in(&mut a, &ctx, SIZE[1], vec![]);
+                }
+                let shown = frame_in(&mut a, &ctx, SIZE[1], vec![]);
+                let (_, r) = shown.iter().find(|(t, _)| t == "Оставить").expect("buttons");
+                let (_, top) = shown.iter().find(|(t, _)| t.starts_with("Починить?") || t.starts_with("Забыть?")).expect("title");
+                assert!(top.top() >= 4.0 && r.bottom() <= SIZE[1] - 12.0, "{name} {order:?}: {top:?} {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn list_scrolls() {
+        let (mut a, ctx) = app(Page::Devices);
+        let last = |a: &mut App, ctx: &egui::Context, events| frame_in(a, ctx, SIZE[1], events).iter().find(|(t, _)| t == "MX Master 3S").map(|(_, r)| r.bottom());
+        let list = egui::pos2(200.0, 180.0);
+        last(&mut a, &ctx, vec![Event::PointerMoved(list)]);
+        for _ in 0..60 {
+            let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -40.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() };
+            last(&mut a, &ctx, vec![wheel]);
+        }
+        assert!(last(&mut a, &ctx, vec![]).is_some_and(|y| y < SIZE[1]));
     }
 
     #[test]
