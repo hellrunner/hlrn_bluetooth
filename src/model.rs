@@ -176,6 +176,11 @@ pub fn tidy(mut list: Vec<Device>) -> Vec<Device> {
     list
 }
 
+/// Puts devices the way the user did; unknown ones stay after them in their own order.
+pub fn arrange(list: &mut [Device], order: &[u64]) {
+    list.sort_by_key(|d| order.iter().position(|a| *a == d.addr).unwrap_or(usize::MAX));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +220,15 @@ mod tests {
         d.connected = false;
         assert_eq!(d.health(), Health::Away);
         assert_eq!(dev("MDR", 1, false, true).health(), Health::Working);
+    }
+
+    #[test]
+    fn own_order() {
+        let mut l = tidy(vec![dev("a", 1, false, false), dev("b", 2, false, true), dev("c", 3, false, false), dev("d", 4, false, false)]);
+        arrange(&mut l, &[]);
+        assert_eq!(l.iter().map(|d| d.addr).collect::<Vec<_>>(), [2, 1, 3, 4]);
+        arrange(&mut l, &[3, 9, 1]);
+        assert_eq!(l.iter().map(|d| d.addr).collect::<Vec<_>>(), [3, 1, 2, 4]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Keeps the state fresh and does the long jobs in the background. The window and the tray only read it and give orders.
 use crate::bt::{self, Ask};
 use crate::charge::{self, Alarm, Charge};
-use crate::model::{Device, Health, tidy};
+use crate::model::{Device, Health, arrange, tidy};
 use crate::power::{Reading, Way};
 use crate::sys::{self, Res};
 use std::collections::{HashMap, HashSet};
@@ -52,6 +52,8 @@ pub struct State {
     pub charge: Charge,
     /// Battery levels asked from the devices themselves.
     pub readings: HashMap<u64, Reading>,
+    /// See Settings::order.
+    pub order: Vec<u64>,
     pub low_at: u8,
     alarm: Alarm,
     /// Notifications for the tray to show: title and text.
@@ -85,8 +87,14 @@ impl State {
         self.charge.note(&devices, charge::now());
         let paired: HashSet<u64> = devices.iter().map(|d| d.addr).collect();
         self.found.retain(|d| !paired.contains(&d.addr));
+        arrange(&mut devices, &self.order);
         self.devices = devices;
         self.warn();
+    }
+
+    pub fn set_order(&mut self, order: &[u64]) {
+        self.order = order.to_vec();
+        arrange(&mut self.devices, order);
     }
 
     fn warn(&mut self) {

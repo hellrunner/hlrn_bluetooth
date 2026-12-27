@@ -44,11 +44,13 @@ pub struct Settings {
     pub wake_pad: bool,
     /// Notify at this battery level, one of LOW_LEVELS; 0: never.
     pub low_at: u8,
+    /// Addresses in the order the user has put the devices; empty: connected first, then by name.
+    pub order: Vec<u64>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { opacity: 75, texture: true, corner: Corner::BottomRight, gap: 12, height: 75, wake_pad: false, low_at: 20 }
+        Self { opacity: 75, texture: true, corner: Corner::BottomRight, gap: 12, height: 75, wake_pad: false, low_at: 20, order: vec![] }
     }
 }
 
@@ -119,7 +121,7 @@ mod tests {
     fn load_and_save() {
         let dir = std::env::temp_dir().join(format!("hlrn-bluetooth-{}", std::process::id()));
         assert_eq!(Settings::load(&dir), Settings::default());
-        let s = Settings { opacity: 55, texture: false, corner: Corner::TopLeft, gap: 0, height: 25, wake_pad: true, low_at: 0 };
+        let s = Settings { opacity: 55, texture: false, corner: Corner::TopLeft, gap: 0, height: 25, wake_pad: true, low_at: 0, order: vec![3, 1] };
         s.save(&dir);
         assert_eq!(Settings::load(&dir), s);
         std::fs::write(dir.join("settings.json"), r#"{"opacity": 3, "height": 7}"#).unwrap();

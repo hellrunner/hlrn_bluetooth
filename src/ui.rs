@@ -9,6 +9,7 @@ use crate::theme::*;
 use crate::{sys, tray};
 use eframe::egui::{self, Color32, RichText};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
@@ -34,6 +35,13 @@ enum Start {
     Tray,
 }
 
+/// A device card on its way to another place.
+struct Drag {
+    addr: u64,
+    /// From the top of the card to the mouse.
+    grab: f32,
+}
+
 pub struct App {
     engine: Arc<Engine>,
     page: Page,
@@ -42,6 +50,10 @@ pub struct App {
     autostart: bool,
     confirm: Option<(Device, Order)>,
     pin: String,
+    drag: Option<Drag>,
+    /// Where cards are drawn while they make room, from the top of the list. Empty when all is still.
+    tops: HashMap<u64, f32>,
+    moving: bool,
     art: Art,
     popup: Arc<Popup>,
     /// What to do once the first frame is painted.
@@ -65,6 +77,7 @@ impl App {
         let mut app = Self::build(&ctx, engine, page);
         app.engine.wake_pad.store(app.settings.wake_pad, Relaxed);
         app.engine.state().low_at = app.settings.low_at;
+        app.engine.state().order = app.settings.order.clone();
         if window != 0 && !demo {
             app.popup = Arc::new(Popup::new(window, app.engine.clone(), &app.settings, app.height()));
             tray::start(app.engine.clone(), app.popup.clone());
@@ -84,6 +97,9 @@ impl App {
             autostart: !engine.demo && settings::autostart(),
             confirm: None,
             pin: String::new(),
+            drag: None,
+            tops: HashMap::new(),
+            moving: false,
             art: Art::new(ctx),
             start: None,
             frames: 0,
@@ -229,10 +245,103 @@ impl App {
             ui.weak("Пока ни одного устройства. Нажми \"Добавить\".");
         }
         let mut orders = vec![];
+        let ids: Vec<u64> = s.devices.iter().map(|d| d.addr).collect();
+        if self.drag.as_ref().is_some_and(|d| !ids.contains(&d.addr)) {
+            self.drag = None;
+        }
+        let start = ui.cursor().top();
+        let mouse = ui.input(|i| i.pointer.latest_pos());
+        // Top and bottom of every place in the list.
+        let mut places = vec![];
+        let mut held = None;
+        let ease = 1.0 - (-18.0 * ui.input(|i| i.stable_dt).min(0.05)).exp();
         for d in &s.devices {
-            self.device(ui, &s, d, &mut orders);
+            let place = ui.cursor().top() - start;
+            let dragged = self.drag.as_ref().filter(|g| g.addr == d.addr).map(|g| g.grab);
+            let top = match (dragged, mouse, self.tops.get(&d.addr)) {
+                (Some(grab), Some(m), _) => m.y - grab - start,
+                (_, _, Some(old)) => old + (place - old) * ease,
+                _ => place,
+            };
+            let shift = egui::emath::TSTransform::from_translation(egui::vec2(0.0, top - place));
+            // The card itself is what the mouse grabs; its buttons lie above and work as usual.
+            let sense = if ids.len() > 1 { egui::Sense::drag() } else { egui::Sense::hover() };
+            let r = ui.scope_builder(egui::UiBuilder::new().id_salt(d.addr).sense(sense), |ui| {
+                if dragged.is_some() {
+                    // On a layer of its own, above the others.
+                    let layer = egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("held"));
+                    let clip = ui.clip_rect();
+                    ui.scope_builder(egui::UiBuilder::new().layer_id(layer), |ui| {
+                        // The clip moves together with the card, so it is moved back first.
+                        ui.set_clip_rect(clip.translate(-shift.translation));
+                        let back = ui.painter().add(egui::Shape::Noop);
+                        let r = ui.scope(|ui| self.device(ui, &s, d, &mut orders)).response;
+                        let frame = egui::epaint::RectShape::new(r.rect, 2.0, Color32::from_rgb(28, 20, 20), egui::Stroke::new(1.0, RED), egui::StrokeKind::Inside);
+                        ui.painter().set(back, frame);
+                    });
+                    ui.ctx().transform_layer_shapes(layer, shift);
+                } else {
+                    ui.with_visual_transform(shift, |ui| self.device(ui, &s, d, &mut orders));
+                }
+            })
+            .response;
+            if ids.len() > 1 && (r.hovered() || r.dragged()) {
+                ui.ctx().set_cursor_icon(if dragged.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            }
+            // Not at once: a press on a button of the card must stay a click.
+            if self.drag.is_none()
+                && r.dragged()
+                && let (Some(m), Some(from)) = (mouse, ui.input(|i| i.pointer.press_origin()))
+                && m.distance(from) > 6.0
+            {
+                held = Some(Drag { addr: d.addr, grab: from.y - r.rect.top() });
+            }
+            places.push((place, r.rect.bottom() - start));
+            self.tops.insert(d.addr, top);
         }
         drop(s);
+        if held.is_some() {
+            self.drag = held;
+        }
+        // A release outside of everything, or with the window hidden.
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.drag = None;
+        }
+        if let Some(from) = self.drag.as_ref().and_then(|g| ids.iter().position(|a| *a == g.addr)) {
+            let top = self.tops[&ids[from]];
+            let bottom = top + places[from].1 - places[from].0;
+            let middle = |i: usize| (places[i].0 + places[i].1) / 2.0;
+            let to = if from > 0 && top < middle(from - 1) {
+                from - 1
+            } else if from + 1 < ids.len() && bottom > middle(from + 1) {
+                from + 1
+            } else {
+                from
+            };
+            if to != from {
+                let mut order = ids.clone();
+                order.swap(from, to);
+                // Devices that are away for a moment, say during a repair, keep their place.
+                order.extend(self.settings.order.iter().filter(|a| !ids.contains(a)));
+                engine.state().set_order(&order);
+                self.settings.order = order;
+            }
+            // Near the edge the list scrolls by itself.
+            let view = ui.clip_rect();
+            if let Some(m) = mouse {
+                let push = (view.top() + 18.0 - m.y).max(0.0) - (m.y - view.bottom() + 18.0).max(0.0);
+                if push != 0.0 {
+                    ui.scroll_with_delta(egui::vec2(0.0, push.clamp(-18.0, 18.0) * 0.4));
+                }
+            }
+            ui.ctx().request_repaint();
+        } else if ids.iter().zip(&places).any(|(a, p)| (self.tops[a] - p.0).abs() > 0.5) && self.moving {
+            ui.ctx().request_repaint();
+        } else {
+            self.moving = false;
+            self.tops.clear();
+        }
+        self.moving |= self.drag.is_some();
         for (d, o) in orders {
             match o {
                 Some(o @ (Order::Forget | Order::Repair)) => self.confirm = Some((d, o)),
@@ -637,8 +746,8 @@ impl eframe::App for App {
             self.first_place(&ui.ctx().clone());
         }
         self.draw(ui);
-        // "Linked but useless" depends on time, not only on events.
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        // Often enough to notice a click elsewhere at once; nothing is drawn while the window is hidden.
+        ui.ctx().request_repaint_after(Duration::from_millis(150));
     }
 }
 
@@ -743,6 +852,54 @@ mod tests {
         a.engine.state().message = None;
         a.engine.state().radio = Some(false);
         assert_eq!(a.height(), ROOMY);
+    }
+
+    fn mouse(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
+    }
+
+    fn names(a: &App) -> Vec<u64> {
+        a.engine.state().devices.iter().map(|d| d.addr).collect()
+    }
+
+    #[test]
+    fn devices_are_dragged() {
+        let (mut a, ctx) = app(Page::Devices);
+        frame(&mut a, &ctx, vec![]);
+        let shown = frame(&mut a, &ctx, vec![]);
+        let start = names(&a);
+        let y = |name: &str| shown.iter().find(|(t, _)| t == name).unwrap().1.center().y;
+        let (from, to) = (egui::pos2(150.0, y("DualSense Wireless Controller")), egui::pos2(150.0, y("MX Master 3S") + 20.0));
+        frame(&mut a, &ctx, vec![Event::PointerMoved(from)]);
+        frame(&mut a, &ctx, vec![mouse(from, true)]);
+        for i in 0..=30 {
+            frame(&mut a, &ctx, vec![Event::PointerMoved(from + (to - from) * (i as f32 / 30.0))]);
+        }
+        // Still in hand: the card follows the mouse.
+        let held = frame(&mut a, &ctx, vec![]);
+        let card = held.iter().find(|(t, _)| t == "DualSense Wireless Controller").unwrap().1;
+        assert!((card.center().y - to.y).abs() < 2.0, "{card:?} {to:?}");
+        frame(&mut a, &ctx, vec![mouse(to, false)]);
+        for _ in 0..60 {
+            frame(&mut a, &ctx, vec![]);
+        }
+        let wanted = [&start[1..], &start[..1]].concat();
+        assert_eq!((names(&a), &a.settings.order), (wanted.clone(), &wanted));
+        assert!(a.drag.is_none() && a.tops.is_empty() && a.confirm.is_none());
+        // A refresh keeps the order.
+        let list = a.engine.state().devices.iter().rev().cloned().collect();
+        a.engine.state().take(list);
+        assert_eq!(names(&a), wanted);
+    }
+
+    #[test]
+    fn a_click_does_not_move_anything() {
+        let (mut a, ctx) = app(Page::Devices);
+        let start = names(&a);
+        click(&mut a, &ctx, "DualSense Wireless Controller");
+        click(&mut a, &ctx, "Отключить");
+        assert_eq!((names(&a), a.settings.order.len()), (start, 0));
+        assert!(a.engine.state().message.is_some());
     }
 
     #[test]
