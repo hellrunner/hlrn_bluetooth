@@ -78,6 +78,29 @@ pub fn remove() {
     }
 }
 
+/// A Windows notification from this icon. "Do not disturb" still works; NIIF_RESPECT_QUIET_TIME
+/// must not be set: with it Windows 11 files the notification away without showing it.
+fn notify(title: &str, text: &str) {
+    let mut n = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: HWND(WINDOW.load(Relaxed) as *mut _),
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_WARNING,
+        ..Default::default()
+    };
+    // The last slots stay zero.
+    for (to, c) in n.szInfoTitle.iter_mut().take(63).zip(title.encode_utf16()) {
+        *to = c;
+    }
+    for (to, c) in n.szInfo.iter_mut().take(255).zip(text.encode_utf16()) {
+        *to = c;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
+    }
+}
+
 fn tip() -> String {
     let Some(t) = TRAY.get() else { return String::new() };
     let s = t.engine.state();
@@ -129,11 +152,19 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, w: WPARAM, l: LPARA
             WM_LBUTTONUP if WAS_OPEN.swap(false, Relaxed) => t.popup.hide(),
             WM_LBUTTONUP => t.popup.show(),
             WM_RBUTTONUP => menu(window, t),
+            NIN_BALLOONUSERCLICK => t.popup.show(),
             _ => {}
         },
         SHOW => t.popup.show(),
         // At logon the taskbar may be late, so the icon is added again until it is there.
-        WM_TIMER => put(if is_there() { NIM_MODIFY } else { NIM_ADD }),
+        WM_TIMER => {
+            put(if is_there() { NIM_MODIFY } else { NIM_ADD });
+            // One at a time: Windows drops the previous one otherwise. Without the icon they wait.
+            let next = if is_there() { let mut s = t.engine.state(); (!s.notices.is_empty()).then(|| s.notices.remove(0)) } else { None };
+            if let Some((title, text)) = next {
+                notify(&title, &text);
+            }
+        }
         m if Some(&m) == RECREATED.get() => put(NIM_ADD),
         _ => return unsafe { DefWindowProcW(window, msg, w, l) },
     }

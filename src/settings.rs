@@ -6,6 +6,7 @@ use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const NAME: &str = "hlrn_bluetooth";
 
+pub const LOW_LEVELS: [u8; 4] = [0, 10, 20, 30];
 pub const HEIGHTS: [u8; 4] = [100, 75, 50, 25];
 
 /// The corner of the screen the window sticks to.
@@ -41,11 +42,13 @@ pub struct Settings {
     pub height: u8,
     /// Switch PlayStation pads to full reports to learn their battery.
     pub wake_pad: bool,
+    /// Notify at this battery level, one of LOW_LEVELS; 0: never.
+    pub low_at: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { opacity: 75, texture: true, corner: Corner::BottomRight, gap: 12, height: 75, wake_pad: false }
+        Self { opacity: 75, texture: true, corner: Corner::BottomRight, gap: 12, height: 75, wake_pad: false, low_at: 20 }
     }
 }
 
@@ -60,6 +63,9 @@ impl Settings {
         let mut s: Self = std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         s.opacity = s.opacity.clamp(30, 100);
         s.gap = s.gap.min(100);
+        if !LOW_LEVELS.contains(&s.low_at) {
+            s.low_at = Self::default().low_at;
+        }
         if !HEIGHTS.contains(&s.height) {
             s.height = Self::default().height;
         }
@@ -113,7 +119,7 @@ mod tests {
     fn load_and_save() {
         let dir = std::env::temp_dir().join(format!("hlrn-bluetooth-{}", std::process::id()));
         assert_eq!(Settings::load(&dir), Settings::default());
-        let s = Settings { opacity: 55, texture: false, corner: Corner::TopLeft, gap: 0, height: 25, wake_pad: true };
+        let s = Settings { opacity: 55, texture: false, corner: Corner::TopLeft, gap: 0, height: 25, wake_pad: true, low_at: 0 };
         s.save(&dir);
         assert_eq!(Settings::load(&dir), s);
         std::fs::write(dir.join("settings.json"), r#"{"opacity": 3, "height": 7}"#).unwrap();

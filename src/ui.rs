@@ -1,10 +1,10 @@
 //! The window: a list of devices, the "add" page and settings.
 use crate::bt::Ask;
 use crate::charge;
-use crate::engine::{Engine, Order, State};
+use crate::engine::{Engine, Order, State, low_notice};
 use crate::model::{Device, Health, addr_text};
 use crate::popup::Popup;
-use crate::settings::{self, Corner, HEIGHTS, Settings};
+use crate::settings::{self, Corner, HEIGHTS, LOW_LEVELS, Settings};
 use crate::theme::*;
 use crate::{sys, tray};
 use eframe::egui::{self, Color32, RichText};
@@ -64,6 +64,7 @@ impl App {
         };
         let mut app = Self::build(&ctx, engine, page);
         app.engine.wake_pad.store(app.settings.wake_pad, Relaxed);
+        app.engine.state().low_at = app.settings.low_at;
         if window != 0 && !demo {
             app.popup = Arc::new(Popup::new(window, app.engine.clone(), &app.settings, app.height()));
             tray::start(app.engine.clone(), app.popup.clone());
@@ -396,6 +397,23 @@ impl App {
         });
         let s = &mut self.settings;
         card(ui, |ui| {
+            line(ui, "Мало заряда", |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                // Right to left, so listed backwards.
+                for p in LOW_LEVELS.into_iter().rev() {
+                    let name = if p == 0 { "Молчать".to_string() } else { format!("{p}%") };
+                    ui.selectable_value(&mut s.low_at, p, name);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Уведомление от Windows.").size(12.5).color(DIM));
+                if ui.small_button("Показать пример").clicked() && !self.engine.demo {
+                    self.engine.state().notices.push(low_notice("Наушники (пример)", 20));
+                }
+            });
+        });
+        self.engine.state().low_at = s.low_at;
+        card(ui, |ui| {
             line(ui, "Всегда читать заряд PlayStation", |ui| {
                 ui.checkbox(&mut s.wake_pad, "");
             });
@@ -725,6 +743,15 @@ mod tests {
         a.engine.state().message = None;
         a.engine.state().radio = Some(false);
         assert_eq!(a.height(), ROOMY);
+    }
+
+    #[test]
+    fn low_level_is_chosen_in_settings() {
+        let (mut a, ctx) = app(Page::Settings);
+        for (name, percent) in [("Молчать", 0), ("30%", 30), ("10%", 10)] {
+            click(&mut a, &ctx, name);
+            assert_eq!((a.settings.low_at, a.engine.state().low_at), (percent, percent));
+        }
     }
 
     #[test]

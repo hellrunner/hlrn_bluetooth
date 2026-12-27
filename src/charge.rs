@@ -19,6 +19,32 @@ pub struct Charge {
     file: Option<PathBuf>,
 }
 
+/// Decides when a low battery is worth a notification: once at the limit and once more at 10%.
+#[derive(Default)]
+pub struct Alarm {
+    /// The level each device has already been reported at.
+    told: HashMap<u64, u8>,
+}
+
+impl Alarm {
+    /// `limit` 0 turns it off.
+    pub fn check(&mut self, addr: u64, percent: u8, charging: bool, limit: u8) -> bool {
+        // Levels come in steps and may jump back and forth, hence the margin.
+        if charging || percent > limit.saturating_add(10) {
+            self.told.remove(&addr);
+        }
+        if limit == 0 || charging || percent > limit {
+            return false;
+        }
+        let stage = if percent <= 10 { 10 } else { limit };
+        if self.told.get(&addr).is_some_and(|t| *t <= stage) {
+            return false;
+        }
+        self.told.insert(addr, stage);
+        true
+    }
+}
+
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -99,6 +125,24 @@ mod tests {
         std::fs::write(dir.join("battery.json"), "junk").unwrap();
         assert_eq!(Charge::load(&dir).last(7), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn alarm_rings_twice() {
+        let mut a = Alarm::default();
+        let mut ring = |p| a.check(1, p, false, 20);
+        assert_eq!([50, 25, 20, 15, 25, 15, 10, 5, 15, 5].map(&mut ring), [false, false, true, false, false, false, true, false, false, false]);
+        assert_eq!([90, 20].map(&mut ring), [false, true]);
+        assert!(a.check(2, 5, false, 20));
+    }
+
+    #[test]
+    fn alarm_is_silent_when_charging_or_off() {
+        let mut a = Alarm::default();
+        assert!(!a.check(1, 5, true, 20) && !a.check(1, 5, false, 0) && !a.check(1, 15, false, 10));
+        assert!(a.check(1, 5, false, 20));
+        assert!(!a.check(1, 5, true, 20));
+        assert!(a.check(1, 5, false, 20));
     }
 
     #[test]

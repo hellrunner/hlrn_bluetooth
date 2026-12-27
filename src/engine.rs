@@ -1,6 +1,6 @@
 //! Keeps the state fresh and does the long jobs in the background. The window and the tray only read it and give orders.
 use crate::bt::{self, Ask};
-use crate::charge::{self, Charge};
+use crate::charge::{self, Alarm, Charge};
 use crate::model::{Device, Health, tidy};
 use crate::power::{Reading, Way};
 use crate::sys::{self, Res};
@@ -52,6 +52,10 @@ pub struct State {
     pub charge: Charge,
     /// Battery levels asked from the devices themselves.
     pub readings: HashMap<u64, Reading>,
+    pub low_at: u8,
+    alarm: Alarm,
+    /// Notifications for the tray to show: title and text.
+    pub notices: Vec<(String, String)>,
     pub message: Option<(bool, String)>,
     pub question: Option<Question>,
 }
@@ -82,6 +86,17 @@ impl State {
         let paired: HashSet<u64> = devices.iter().map(|d| d.addr).collect();
         self.found.retain(|d| !paired.contains(&d.addr));
         self.devices = devices;
+        self.warn();
+    }
+
+    fn warn(&mut self) {
+        for d in &self.devices {
+            let Some(percent) = d.battery.filter(|_| d.connected) else { continue };
+            let charging = self.readings.get(&d.addr).is_some_and(|r| r.charging);
+            if self.alarm.check(d.addr, percent, charging, self.low_at) {
+                self.notices.push(low_notice(&d.name, percent));
+            }
+        }
     }
 
     pub fn see(&mut self, d: Device) {
@@ -94,6 +109,10 @@ impl State {
         self.found.push(d);
         self.found = tidy(std::mem::take(&mut self.found));
     }
+}
+
+pub fn low_notice(name: &str, percent: u8) -> (String, String) {
+    (format!("Мало заряда: {percent}%"), format!("{name}: пора на зарядку."))
 }
 
 pub struct Engine {
@@ -206,6 +225,7 @@ impl Engine {
                 s.readings.insert(d.addr, r);
                 let s = &mut *s;
                 s.charge.note(&s.devices, charge::now());
+                s.warn();
             }
             drop(s);
             self.repaint();
@@ -493,6 +513,23 @@ mod tests {
         assert_eq!(s.devices[0].battery, Some(55));
         s.take(vec![dev("pad", 1, false, false, false)]);
         assert_eq!((s.devices[0].battery, s.charge.last(1).map(|l| l.percent)), (None, Some(55)));
+    }
+
+    #[test]
+    fn low_battery_is_reported_once() {
+        let mut s = State { low_at: 20, ..Default::default() };
+        let low = |connected| vec![Device { battery: Some(15), ..dev("pad", 1, false, connected, true) }];
+        s.take(low(false));
+        assert!(s.notices.is_empty());
+        s.take(low(true));
+        s.take(low(true));
+        assert_eq!(s.notices, [low_notice("pad", 15)]);
+        // The pad is put on charge, then taken off.
+        s.readings.insert(1, Reading { percent: 15, charging: true, parts: vec![] });
+        s.take(low(true));
+        s.readings.clear();
+        s.take(low(true));
+        assert_eq!(s.notices.len(), 2);
     }
 
     #[test]
